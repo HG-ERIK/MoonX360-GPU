@@ -157,6 +157,9 @@ static void log_init(void)
     }
 }
 
+#ifndef XDK_DEBUG_TRACE
+#define XDK_DEBUG_TRACE 1
+#endif
 void plat_log(const char *line)
 {
     struct sockaddr_in to;
@@ -164,6 +167,8 @@ void plat_log(const char *line)
     int n;
 
     diagnostic_add(line);
+    if(XDK_DEBUG_TRACE&&strncmp(line,"[NET]",5)&&strncmp(line,"[SYSUI]",7))
+        OutputDebugStringA(line);   /* every line to the debug channel */
     if(!strncmp(line,"[NET]",5)||!strncmp(line,"[SYSUI]",7)) {
         OutputDebugStringA(line);
         if(connection_trace_ready) {

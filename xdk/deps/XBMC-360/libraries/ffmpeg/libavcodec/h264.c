@@ -46,6 +46,8 @@
 #include "thread.h"
 #include "vdpau_internal.h"
 #include "libavutil/avassert.h"
+unsigned __int64 __mftb(void);
+#pragma intrinsic(__mftb)
 #ifdef XDK_H264_STAGE_PROFILE
 #include <xtl.h>
 static uint64_t xbox_h264_profile_ticks(void)
@@ -1161,10 +1163,21 @@ static void init_dequant_tables(H264Context *h)
     }
 }
 
+/* Slice contexts: one per slice decoded at once. More contexts than threads (ff_h264_slice_contexts) put all
+ * slices of a picture in one dispatch, the threads take them one after another. */
+int ff_h264_slice_contexts;
+
+static int h264_slice_contexts(H264Context *h)
+{
+    if (!HAVE_THREADS || !(h->avctx->active_thread_type & FF_THREAD_SLICE))
+        return 1;
+    return FFMIN(MAX_THREADS, FFMAX(h->avctx->thread_count, ff_h264_slice_contexts));
+}
+
 int ff_h264_alloc_tables(H264Context *h)
 {
     const int big_mb_num    = h->mb_stride * (h->mb_height + 1);
-    const int row_mb_num    = 2*h->mb_stride*FFMAX(h->avctx->thread_count, 1);
+    const int row_mb_num    = 2*h->mb_stride*FFMAX(h264_slice_contexts(h), 1);
     int x, y, i;
 
     FF_ALLOCZ_OR_GOTO(h->avctx, h->intra4x4_pred_mode,
@@ -1734,6 +1747,16 @@ static int decode_update_thread_context(AVCodecContext *dst,
     return err;
 }
 
+/* Planes of the picture being decoded, for ff_h264_deblock_hook (h264_loopfilter.c). */
+uint8_t *ff_h264_deblock_plane[3];
+int ff_h264_deblock_linesize[2];
+int ff_h264_deblock_frames;
+/* GPU decoder groundwork (MoonX360 docs/GPU_DECODER_PLAN.md, M0): 1 = record each macroblock's parse result,
+ * 2 = parse only (no prediction, no transforms), 4 = fill each new picture with a pattern first,
+ * 8 = only fill each macroblock's GpuJobMb (for the GPU edge pass). */
+int ff_h264_gpujob_mode;
+GpuJobMb *ff_h264_gpujob_mbs;
+
 int ff_h264_frame_start(H264Context *h)
 {
     Picture *pic;
@@ -1784,6 +1807,21 @@ int ff_h264_frame_start(H264Context *h)
     h->cur_pic_ptr = pic;
     h->cur_pic     = *h->cur_pic_ptr;
     h->cur_pic.f.extended_data = h->cur_pic.f.data;
+    ff_h264_deblock_plane[0] = pic->f.data[0];
+    ff_h264_deblock_plane[1] = pic->f.data[1];
+    ff_h264_deblock_plane[2] = pic->f.data[2];
+    ff_h264_deblock_linesize[0] = pic->f.linesize[0];
+    ff_h264_deblock_linesize[1] = pic->f.linesize[1];
+    ff_h264_deblock_frames++;
+    if (ff_h264_gpujob_mode & 4) {      /* test: parsing must give the same result whatever the pixels hold */
+        int y, v = (ff_h264_deblock_frames * 37) & 255;
+        for (y = 0; y < h->mb_height * 16; y++)
+            memset(pic->f.data[0] + y * pic->f.linesize[0], v + y, h->mb_width * 16);
+        for (y = 0; y < h->mb_height * 8; y++) {
+            memset(pic->f.data[1] + y * pic->f.linesize[1], v ^ y, h->mb_width * 8);
+            memset(pic->f.data[2] + y * pic->f.linesize[1], v + 2 * y, h->mb_width * 8);
+        }
+    }
 
     if (CONFIG_ERROR_RESILIENCE) {
         ff_er_frame_start(&h->er);
@@ -3019,9 +3057,7 @@ static enum PixelFormat get_pixel_format(H264Context *h, int force_callback)
 
 static int h264_slice_header_init(H264Context *h, int reinit)
 {
-    int nb_slices = (HAVE_THREADS &&
-                     h->avctx->active_thread_type & FF_THREAD_SLICE) ?
-                    h->avctx->thread_count : 1;
+    int nb_slices = h264_slice_contexts(h);
     int i;
 
     if(    FFALIGN(h->avctx->width , 16                                 ) == h->width
@@ -3087,6 +3123,7 @@ static int h264_slice_header_init(H264Context *h, int reinit)
             H264Context *c;
             c = h->thread_context[i] = av_mallocz(sizeof(H264Context));
             c->avctx       = h->avctx;
+            c->gj_ctx      = i % GJ_CTX;
             if (CONFIG_ERROR_RESILIENCE) {
                 c->dsp         = h->dsp;
             }
@@ -3155,6 +3192,10 @@ static enum AVPixelFormat non_j_pixfmt(enum AVPixelFormat a)
  *
  * @return 0 if okay, <0 if an error occurred, 1 if decoding must not be multithreaded
  */
+extern void (*ff_h264_deblock_hook)(int kind, const uint8_t *pix, int alpha, int beta, const int8_t *tc);
+typedef struct GpuDeblockSlice { int first_mb, alpha, beta, qp_thresh, filter; } GpuDeblockSlice;
+static GpuDeblockSlice gpu_deblock_slice[MAX_SLICES];
+
 static int decode_slice_header(H264Context *h, H264Context *h0)
 {
     unsigned int first_mb_in_slice;
@@ -3773,6 +3814,7 @@ static int decode_slice_header(H264Context *h, H264Context *h0)
         }
     }
 
+    h->gpujob_filter = h->deblocking_filter;
     if (h->avctx->skip_loop_filter >= AVDISCARD_ALL ||
         (h->avctx->skip_loop_filter >= AVDISCARD_NONKEY &&
          h->slice_type_nos != AV_PICTURE_TYPE_I) ||
@@ -3782,7 +3824,7 @@ static int decode_slice_header(H264Context *h, H264Context *h0)
          h->nal_ref_idc == 0))
         h->deblocking_filter = 0;
 
-    if (h->deblocking_filter == 1 && h0->max_contexts > 1) {
+    if (h->deblocking_filter == 1 && h0->max_contexts > 1 && !ff_h264_deblock_hook) {
         if (h->avctx->flags2 & CODEC_FLAG2_FAST) {
             /* Cheat slightly for speed:
              * Do not bother to deblock across slices. */
@@ -3860,6 +3902,18 @@ static int decode_slice_header(H264Context *h, H264Context *h0)
         for (i = 16; i < 48; i++)
             ref2frm[i + 4] = 4 * id_list[(i - 16) >> 1] +
                              (h->ref_list[j][i].f.reference & 3);
+    }
+
+    if (ff_h264_deblock_hook) {
+        GpuDeblockSlice *gs = &gpu_deblock_slice[h->slice_num & (MAX_SLICES - 1)];
+        gs->first_mb  = h->resync_mb_x + (h->resync_mb_y >> FIELD_OR_MBAFF_PICTURE) * h->mb_width;
+        gs->alpha     = h->slice_alpha_c0_offset;
+        gs->beta      = h->slice_beta_offset;
+        gs->qp_thresh = h->qp_thresh;
+        gs->filter    = h->deblocking_filter;
+        if (h != h0)
+            memcpy(h0->ref2frm[h->slice_num & (MAX_SLICES - 1)], h->ref2frm[h->slice_num & (MAX_SLICES - 1)],
+                   sizeof(h->ref2frm[0]));
     }
 
     if (h->ref_count[0]) h->er.last_pic = &h->ref_list[0][0];
@@ -4186,8 +4240,9 @@ static void loop_filter(H264Context *h, int start_x, int end_x)
                     linesize   = h->mb_linesize   = h->linesize;
                     uvlinesize = h->mb_uvlinesize = h->uvlinesize;
                 }
-                backup_mb_border(h, dest_y, dest_cb, dest_cr, linesize,
-                                 uvlinesize, 0);
+                if (!(ff_h264_gpujob_mode & 2))     /* parse only: no intra prediction reads the borders */
+                    backup_mb_border(h, dest_y, dest_cb, dest_cr, linesize,
+                                     uvlinesize, 0);
                 if (fill_filter_caches(h, mb_type))
                     continue;
                 h->chroma_qp[0] = get_chroma_qp(h, 0, h->cur_pic.f.qscale_table[mb_xy]);
@@ -4211,6 +4266,44 @@ static void loop_filter(H264Context *h, int start_x, int end_x)
     h->xbox_parallel_diagnostic.loopfilter_ticks += xbox_h264_profile_ticks() - profile_start;
     h->xbox_parallel_diagnostic.loopfilter_calls++;
 #endif
+}
+
+/* GPU deblocking: slices decode in parallel with the loop filter only recording its edges (ff_h264_deblock_hook).
+ * The first macroblock row of each slice reads its neighbours in the slice above, which another thread may still
+ * be decoding, so those macroblocks are recorded again once every slice is done. */
+static void gpu_deblock_fixup(H264Context *h)
+{
+    int s, i, n = FFMIN(h->current_slice, MAX_SLICES - 1);
+    const int alpha = h->slice_alpha_c0_offset, beta = h->slice_beta_offset, qp_thresh = h->qp_thresh;
+    const int filter = h->deblocking_filter, slice_num = h->slice_num, list_count = h->list_count;
+    const int mb_x = h->mb_x, mb_y = h->mb_y;
+
+    if (FRAME_MBAFF || h->picture_structure != PICT_FRAME)
+        return;
+    for (s = 2; s <= n; s++) {
+        int first = gpu_deblock_slice[s].first_mb;
+        for (i = first; i <= first + h->mb_width && i < h->mb_num; i++) {
+            int x = i % h->mb_width, y = i / h->mb_width, sn = h->slice_table[x + y * h->mb_stride];
+            const GpuDeblockSlice *gs = &gpu_deblock_slice[sn & (MAX_SLICES - 1)];
+            if (sn == 0xFFFF)
+                continue;
+            h->slice_alpha_c0_offset = gs->alpha;
+            h->slice_beta_offset     = gs->beta;
+            h->qp_thresh             = gs->qp_thresh;
+            h->deblocking_filter     = gs->filter;
+            ff_h264_deblock_hook(-1, h->cur_pic.f.data[0] + y * 16 * h->linesize + x * 16, 0, 0, NULL);
+            h->mb_y = y;
+            loop_filter(h, x, x + 1);
+        }
+    }
+    h->slice_alpha_c0_offset = alpha;
+    h->slice_beta_offset     = beta;
+    h->qp_thresh             = qp_thresh;
+    h->deblocking_filter     = filter;
+    h->slice_num             = slice_num;
+    h->list_count            = list_count;
+    h->mb_x                  = mb_x;
+    h->mb_y                  = mb_y;
 }
 
 static void predict_field_decoding_flag(H264Context *h)
@@ -4267,10 +4360,375 @@ static void er_add_slice(H264Context *h, int startx, int starty,
     }
 }
 
+/* GPU decoder groundwork, M0 (ff_h264_gpujob_mode): per macroblock a hash of everything the parse produced
+ * (type, modes, motion, coefficients), its kind and slice; ff_h264_gpujob_picture() sums them up per picture and
+ * counts the dependent intra steps a GPU wavefront would need. Slice threads write only their own macroblocks. */
+#define GJ_MAX_MB (120 * 68)
+static uint32_t gj_hash[GJ_MAX_MB];
+static uint8_t  gj_kind[GJ_MAX_MB];     /* 0 inter, 1 skip, 2 I4x4, 3 I8x8, 4 I16x16, 5 PCM, 255 not decoded */
+static uint8_t  gj_flags[GJ_MAX_MB];    /* 1 sub-8x8 partition, 2 inter with 8x8 transform */
+static uint16_t gj_slice[GJ_MAX_MB];
+static uint16_t gj_level[GJ_MAX_MB * 16];
+static GpuJobMb gj_mb[GJ_MAX_MB];      /* the job: what the GPU passes will read */
+static int gj_mbw, gj_mbh, gj_type;
+#define GJ_MB (ff_h264_gpujob_mbs ? ff_h264_gpujob_mbs : gj_mb)
+GpuCoefLists *ff_h264_gpujob_coefs;
+long ff_h264_gpujob_count;
+volatile long ff_h264_gpujob_bad;
+void (*ff_h264_gpujob_slice_hook)(int ctx, int first_mb, int mbs);
+long _InterlockedExchangeAdd(long volatile *addend, long value);
+#pragma intrinsic(_InterlockedExchangeAdd)
+
+/* The macroblock's coded blocks into the coefficient lists. The DC transforms that hl_decode_mb would do run on a
+ * copy here, or in place when only parsing (h->mb is cleared afterwards). Blocks are picked as hl_decode_mb's
+ * idct calls pick them (8-bit, no transform bypass: the GPU path's limits). */
+#include <vectorintrinsics.h>
+
+/* Zeroes n bytes at p (both multiples of 16): vector stores, dcbz for the whole cache lines inside. */
+static av_always_inline void gj_zero(void *p, int n)
+{
+    char *a = p, *e = a + n, *l = (char *)(((uintptr_t)a + 127) & ~(uintptr_t)127);
+    __vector4 z = __vzero();
+    for (; a < l && a < e; a += 16)
+        __stvx(z, a, 0);
+    for (; a + 128 <= e; a += 128)
+        __dcbz128(0, a);
+    for (; a < e; a += 16)
+        __stvx(z, a, 0);
+}
+
+/* A list record: header (macroblock, block, 6 zero) and n16 x 8 coefficients, all 16-byte aligned. */
+static av_always_inline void gj_record(int16_t *r, int mb, int b, const int16_t *src, int n16)
+{
+    int i;
+    __stvx(__vzero(), r, 0);
+    r[0] = mb;
+    r[1] = b;
+    for (i = 0; i < n16; i++)
+        __stvx(__lvx(src, 16 * i), r, 16 + 16 * i);
+}
+
+static void gpujob_coefs(H264Context *h, int mb, int mb_type)
+{
+    GpuCoefLists *L = ff_h264_gpujob_coefs;
+    const uint8_t *nnz = h->non_zero_count_cache;
+    int16_t copy[16 * 48], *c = copy, *r;
+    int i, n4 = 0, n8 = 0, b4[24], b8[4], i16 = IS_INTRA16x16(mb_type), ctx = h->gj_ctx;
+    int pad[2] = { 0, 0 };
+    long at;
+
+    if (ff_h264_gpujob_mode & 2)
+        c = h->mb;
+    else
+        memcpy(c, h->mb, sizeof(copy));
+    if (i16 && h->non_zero_count_cache[scan8[LUMA_DC_BLOCK_INDEX]])
+        h->h264dsp.h264_luma_dc_dequant_idct(c, h->mb_luma_dc[0], h->dequant4_coeff[0][h->qscale][0]);
+    if (h->cbp & 0x30) {
+        if (h->non_zero_count_cache[scan8[CHROMA_DC_BLOCK_INDEX + 0]])
+            h->h264dsp.h264_chroma_dc_dequant_idct(c + 256, h->dequant4_coeff[IS_INTRA(mb_type) ? 1 : 4][h->chroma_qp[0]][0]);
+        if (h->non_zero_count_cache[scan8[CHROMA_DC_BLOCK_INDEX + 1]])
+            h->h264dsp.h264_chroma_dc_dequant_idct(c + 512, h->dequant4_coeff[IS_INTRA(mb_type) ? 2 : 5][h->chroma_qp[1]][0]);
+    }
+    if (i16) {
+        for (i = 0; i < 16; i++)
+            if (nnz[scan8[i]] || c[16 * i])
+                b4[n4++] = i;
+    } else if (h->cbp & 15) {
+        if (IS_8x8DCT(mb_type)) {
+            for (i = 0; i < 4; i++)
+                if (nnz[scan8[4 * i]])
+                    b8[n8++] = i;
+        } else
+            for (i = 0; i < 16; i++)
+                if (nnz[scan8[i]])
+                    b4[n4++] = i;
+    }
+    if (h->cbp & 0x30)
+        for (i = 0; i < 8; i++) {                  /* Cb blocks 16-19 at 256, Cr 32-35 at 512 */
+            int k = 16 + (i >> 2) * 16 + (i & 3);
+            if (nnz[scan8[k]] || c[16 * k])
+                b4[n4++] = 16 + i;
+        }
+    for (i = 0; i < n8; i++)                       /* coded blocks for the GPU passes (job pad) */
+        pad[0] |= 15 << (4 * b8[i]);
+    for (i = 0; i < n4; i++)
+        pad[b4[i] >> 4] |= 1 << (b4[i] & 15);
+    GJ_MB[mb].pad[0] = pad[0];                     /* zero before (gpujob_fill) */
+    GJ_MB[mb].pad[1] = pad[1];
+    for (i = 0; i < n4; i++) {
+        int b = b4[i];
+        long o;
+        if (L->ctx[ctx].cur4 == L->ctx[ctx].end4) {
+            L->ctx[ctx].cur4 = _InterlockedExchangeAdd(&L->n4, GJ_CHUNK4);
+            L->ctx[ctx].end4 = L->ctx[ctx].cur4 + GJ_CHUNK4;
+            if (L->own4 && L->ctx[ctx].cur4 / GJ_CHUNK4 < L->nown4)
+                L->own4[L->ctx[ctx].cur4 / GJ_CHUNK4] = ctx + 1;
+        }
+        at = L->ctx[ctx].cur4++;
+        if (at >= L->cap4)
+            continue;
+        r = L->b4 + at * 24;
+        o = (at * 48 + 127) & ~127;                 /* a cache line that starts in this record: zero, no read */
+        if (o < at * 48 + 48)
+            __dcbz128(0, (char *)L->b4 + o);
+        gj_record(r, mb, b, b < 16 ? c + 16 * b : c + 256 + ((b - 16) >> 2) * 256 + ((b - 16) & 3) * 16, 2);
+    }
+    for (i = 0; i < n8; i++) {
+        long o;
+        if (L->ctx[ctx].cur8 == L->ctx[ctx].end8) {
+            L->ctx[ctx].cur8 = _InterlockedExchangeAdd(&L->n8, GJ_CHUNK8);
+            L->ctx[ctx].end8 = L->ctx[ctx].cur8 + GJ_CHUNK8;
+            if (L->own8 && L->ctx[ctx].cur8 / GJ_CHUNK8 < L->nown8)
+                L->own8[L->ctx[ctx].cur8 / GJ_CHUNK8] = ctx + 1;
+        }
+        at = L->ctx[ctx].cur8++;
+        if (at >= L->cap8)
+            continue;
+        r = L->b8 + at * 72;
+        o = (at * 144 + 127) & ~127;
+        if (o < at * 144 + 144)
+            __dcbz128(0, (char *)L->b8 + o);
+        if (o + 128 < at * 144 + 144)
+            __dcbz128(0, (char *)L->b8 + o + 128);
+        gj_record(r, mb, b8[i], c + 64 * b8[i], 8);
+    }
+}
+
+/* The macroblock's job (what the GPU passes read). */
+static void gpujob_fill(H264Context *h)
+{
+    const int mb_xy = h->mb_xy, mb_type = h->cur_pic.f.mb_type[mb_xy];
+    const int qp = h->cur_pic.f.qscale_table[mb_xy], bd = 6 * (h->sps.bit_depth_luma - 8);
+    GpuJobMb *j = &GJ_MB[h->mb_x + h->mb_y * h->mb_width];
+    int i, nz;
+
+    if (h->mb_width * h->mb_height > GJ_MAX_MB)
+        return;
+    j->intra     = !!IS_INTRA(mb_type);
+    j->t8        = !!IS_8x8DCT(mb_type);
+    j->qp        = qp;
+    j->qpc[0]    = get_chroma_qp(h, 0, qp);
+    j->qpc[1]    = get_chroma_qp(h, 1, qp);
+    j->filter    = h->gpujob_filter;
+    j->alpha_off = h->slice_alpha_c0_offset - bd;
+    j->beta_off  = h->slice_beta_offset - bd;
+    j->slice     = h->slice_num;
+    for (i = 0, nz = 0; i < 16; i++)                    /* in a register: no load-hit-store per bit */
+        nz |= (h->non_zero_count[mb_xy][i] != 0) << i;
+    j->nnz       = nz;
+    if (!j->intra) {
+        const int b_xy = h->mb2b_xy[mb_xy];
+        if (*(const uint32_t *)&h->cur_pic.f.ref_index[0][4 * mb_xy])   /* the GPU predicts from one picture */
+            ff_h264_gpujob_bad |= GJ_REF_IDX;
+        for (i = 0; i < 4; i++)
+            memcpy(j->mv[i * 4], h->cur_pic.f.motion_val[0][b_xy + i * h->b_stride], 16);
+    } else {                            /* intra: prediction info in place of the motion vectors */
+        uint8_t *q = (uint8_t *)j->mv;
+        memset(j->mv, 0, sizeof(j->mv));
+        q[0] = IS_INTRA16x16(mb_type) ? 1 : IS_INTRA_PCM(mb_type) ? 4 : IS_8x8DCT(mb_type) ? 2 : 3;
+        q[1] = h->intra16x16_pred_mode;
+        q[2] = h->chroma_pred_mode;
+        for (i = 0; i < 4; i++)
+            q[3 + i] = h->intra4x4_pred_mode_cache[scan8[4 * i]];
+        q[8]  = h->topleft_samples_available >> 8;
+        q[9]  = h->topleft_samples_available;
+        q[10] = h->topright_samples_available >> 8;
+        q[11] = h->topright_samples_available;
+        if (q[0] == 3)                  /* I4x4: the mode of every 4x4 block, FFmpeg's block order */
+            for (i = 0; i < 16; i++)
+                q[12 + i] = h->intra4x4_pred_mode_cache[scan8[i]];
+    }
+    j->pad[0]    = j->pad[1] = 0;
+    if (ff_h264_gpujob_coefs && !IS_INTRA_PCM(mb_type))
+        gpujob_coefs(h, h->mb_x + h->mb_y * h->mb_width, mb_type);
+}
+
+static uint32_t gj_fnv(uint32_t x, const void *p, int n)
+{
+    const uint8_t *b = p;
+    while (n--)
+        x = (x ^ *b++) * 16777619u;
+    return x;
+}
+
+static void gpujob_record(H264Context *h)
+{
+    const int mb_xy = h->mb_xy, mb_type = h->cur_pic.f.mb_type[mb_xy];
+    const int mb = h->mb_x + h->mb_y * h->mb_width;     /* mb_xy has a stride of mb_width + 1 */
+    uint32_t x = 2166136261u;
+    int kind, flags = 0, i;
+
+    if (h->mb_width * h->mb_height > GJ_MAX_MB)
+        return;
+    gj_mbw  = h->mb_width;
+    gj_mbh  = h->mb_height;
+    gj_type = h->slice_type_nos;
+    x = gj_fnv(x, &mb_type, 4);
+    x = gj_fnv(x, &h->cbp, 4);
+    x = gj_fnv(x, &h->qscale, 4);
+    if (IS_INTRA_PCM(mb_type))
+        kind = 5;
+    else if (IS_INTRA16x16(mb_type))
+        kind = 4;
+    else if (IS_INTRA4x4(mb_type))
+        kind = IS_8x8DCT(mb_type) ? 3 : 2;
+    else
+        kind = IS_SKIP(mb_type) ? 1 : 0;
+    if (kind == 2 || kind == 3)
+        for (i = 0; i < 16; i++)
+            x = gj_fnv(x, &h->intra4x4_pred_mode_cache[scan8[i]], 1);
+    if (kind == 4)
+        x = gj_fnv(x, &h->intra16x16_pred_mode, 4);
+    if (kind >= 2 && kind <= 4)
+        x = gj_fnv(x, &h->chroma_pred_mode, 4);
+    if (kind <= 1) {
+        const int b_xy = h->mb2b_xy[mb_xy];
+        for (i = 0; i < 4; i++)
+            x = gj_fnv(x, h->cur_pic.f.motion_val[0][b_xy + i * h->b_stride], 16);
+        x = gj_fnv(x, &h->cur_pic.f.ref_index[0][4 * mb_xy], 4);
+        if (IS_8X8(mb_type))
+            for (i = 0; i < 4; i++)
+                if (!IS_SUB_8X8(h->sub_mb_type[i]))
+                    flags |= 1;
+        if (IS_8x8DCT(mb_type))
+            flags |= 2;
+    }
+    if (kind != 5)
+        x = gj_fnv(x, h->mb, 16 * 48 * sizeof(int16_t));    /* Y 0-255, Cb 256-511, Cr 512-767 */
+    if (kind == 4)
+        x = gj_fnv(x, h->mb_luma_dc[0], 16 * sizeof(int16_t));
+    gpujob_fill(h);
+    gj_hash[mb]  = x;
+    gj_kind[mb]  = kind;
+    gj_flags[mb] = flags;
+    gj_slice[mb] = h->slice_num;
+}
+
+static av_always_inline void gpujob_decode_mb(H264Context *h)
+{
+    if (ff_h264_gpujob_mode & 1)
+        gpujob_record(h);
+    else if (ff_h264_gpujob_mode & 8)
+        gpujob_fill(h);
+    if (ff_h264_gpujob_mode & 2) {
+        h->gj_mbs++;
+        h->list_counts[h->mb_xy] = h->list_count;       /* read back by loop_filter(), set in hl_decode_mb */
+        gj_zero(h->mb, 16 * 48 * sizeof(int16_t));      /* what the transforms leave behind */
+        return;
+    }
+    ff_h264_hl_decode_mb(h);
+}
+
+/* Level of a 4x4 cell (0 outside the picture or in another slice). */
+static int gj_cell(int cx, int cy, int slice)
+{
+    if (cx < 0 || cy < 0 || cx >= gj_mbw * 4)
+        return 0;
+    return gj_slice[(cy >> 2) * gj_mbw + (cx >> 2)] == slice ? gj_level[cy * gj_mbw * 4 + cx] : 0;
+}
+
+/* An intra block of s x s cells: 1 + the highest level it predicts from (left, top-left, top, top-right). */
+static int gj_unit(int cx, int cy, int s, int tr, int slice)
+{
+    int i, v, l = 0;
+    for (i = -1; i < s; i++)
+        if ((v = gj_cell(cx - 1, cy + i, slice)) > l)
+            l = v;
+    for (i = 0; i < (tr ? 2 * s : s); i++)
+        if ((v = gj_cell(cx + i, cy - 1, slice)) > l)
+            l = v;
+    l++;
+    for (i = 0; i < s * s; i++)
+        gj_level[(cy + i / s) * gj_mbw * 4 + cx + i % s] = l;
+    return l;
+}
+
+static int gj_zorder(int x, int y)
+{
+    return (y >> 1) * 8 + (x >> 1) * 4 + (y & 1) * 2 + (x & 1);
+}
+
+/* Runs the C model of the deblocking edges over the last picture's jobs (reports through ff_h264_deblock_hook). */
+void ff_h264_gpujob_model_edges(void)
+{
+    ff_h264_gpujob_edges(GJ_MB, gj_mbw, gj_mbh);
+}
+
+/* Forget everything recorded (before the first picture). */
+void ff_h264_gpujob_reset(void)
+{
+    memset(gj_kind, 255, sizeof(gj_kind));
+}
+
+/* out: 0 parse hash, 1 intra picture, 2-7 macroblocks per kind (inter, skip, I4x4, I8x8, I16x16, PCM),
+ * 8 sub-8x8 partitions, 9 inter with 8x8 transform, 10 intra levels, 11 macroblocks decoded. Then forgets. */
+void ff_h264_gpujob_picture(uint32_t out[12])
+{
+    int mb, k, n = gj_mbw * gj_mbh, maxl = 0;
+    uint32_t x = 2166136261u;
+
+    memset(out, 0, 12 * sizeof(uint32_t));
+    out[1] = gj_type == AV_PICTURE_TYPE_I;
+    for (mb = 0; mb < n; mb++) {
+        int kind = gj_kind[mb], cx = (mb % gj_mbw) * 4, cy = (mb / gj_mbw) * 4, s = gj_slice[mb], l = 0;
+        if (kind == 255)
+            continue;
+        out[11]++;
+        out[2 + kind]++;
+        out[8] += gj_flags[mb] & 1;
+        out[9] += (gj_flags[mb] >> 1) & 1;
+        x = gj_fnv(x, &gj_hash[mb], 4);
+        if (kind == 2) {
+            for (k = 0; k < 16; k++) {
+                int ux = (k & 4 ? 2 : 0) + (k & 1), uy = (k & 8 ? 2 : 0) + ((k >> 1) & 1);
+                int tr = uy == 0 || (ux + 1 < 4 && gj_zorder(ux + 1, uy - 1) < k);
+                if ((l = gj_unit(cx + ux, cy + uy, 1, tr, s)) > maxl)
+                    maxl = l;
+            }
+        } else if (kind == 3) {
+            for (k = 0; k < 4; k++) {
+                int ux = (k & 1) * 2, uy = (k >> 1) * 2;
+                if ((l = gj_unit(cx + ux, cy + uy, 2, uy == 0 || (k == 2), s)) > maxl)
+                    maxl = l;
+            }
+        } else if (kind == 4) {
+            if ((l = gj_unit(cx, cy, 4, 0, s)) > maxl)
+                maxl = l;
+        } else {
+            for (k = 0; k < 16; k++)
+                gj_level[(cy + k / 4) * gj_mbw * 4 + cx + k % 4] = 0;
+        }
+    }
+    out[0]  = x;
+    out[10] = maxl;
+    memset(gj_kind, 255, sizeof(gj_kind));
+}
+
 static int decode_slice_body(struct AVCodecContext *avctx, void *arg)
 {
     H264Context *h = *(void **)arg;
     int lf_x_start = h->mb_x;
+
+    if (ff_h264_gpujob_mode & 8) {      /* what the GPU decoder cannot build (it predicts from the last picture) */
+        long bad = 0;
+        if (h->slice_type_nos == AV_PICTURE_TYPE_B)
+            bad |= GJ_B_SLICE;
+        if (h->use_weight || h->use_weight_chroma)
+            bad |= GJ_WEIGHTED;
+        if (FIELD_OR_MBAFF_PICTURE)
+            bad |= GJ_FIELD;
+        if (h->sps.chroma_format_idc != 1 || h->sps.bit_depth_luma != 8)
+            bad |= GJ_FORMAT;
+        if (!h->pps.cabac)
+            bad |= GJ_CAVLC;
+        if (!h->nal_ref_idc)
+            bad |= GJ_NONREF;
+        if (h->slice_type_nos == AV_PICTURE_TYPE_P &&
+            (!h->short_ref[0] || h->ref_list[0][0].f.data[0] != h->short_ref[0]->f.data[0]))
+            bad |= GJ_REF_NOT_PREV;
+        if (bad)
+            ff_h264_gpujob_bad |= bad;  /* rare; a lost bit only delays the reaction by a picture */
+    }
 #ifdef XDK_H264_STAGE_PROFILE
     unsigned profile_mb_ordinal = 0;
 #endif
@@ -4301,6 +4759,7 @@ static int decode_slice_body(struct AVCodecContext *avctx, void *arg)
             int profile_sample = !(profile_mb_ordinal++ & 31);
             uint64_t profile_start = profile_sample ? xbox_h264_profile_ticks() : 0;
 #endif
+            uint64_t p0 = __mftb(), p1, p2;
             ret = ff_h264_decode_mb_cabac(h);
 #ifdef XDK_H264_STAGE_PROFILE
             if (profile_sample) {
@@ -4309,9 +4768,13 @@ static int decode_slice_body(struct AVCodecContext *avctx, void *arg)
             }
 #endif
             // STOP_TIMER("decode_mb_cabac")
+            p1 = __mftb();
+            h->xbox_parallel_diagnostic.mb_ticks += p1 - p0;
 
             if (ret >= 0)
-                ff_h264_hl_decode_mb(h);
+                gpujob_decode_mb(h);
+            p2 = __mftb();
+            h->xbox_parallel_diagnostic.job_ticks += p2 - p1;
 
             // FIXME optimal? or let mb_decode decode 16x32 ?
             if (ret >= 0 && FRAME_MBAFF) {
@@ -4320,7 +4783,7 @@ static int decode_slice_body(struct AVCodecContext *avctx, void *arg)
                 ret = ff_h264_decode_mb_cabac(h);
 
                 if (ret >= 0)
-                    ff_h264_hl_decode_mb(h);
+                    gpujob_decode_mb(h);
                 h->mb_y--;
             }
             eos = get_cabac_terminate(&h->cabac);
@@ -4383,7 +4846,7 @@ static int decode_slice_body(struct AVCodecContext *avctx, void *arg)
 #endif
 
             if (ret >= 0)
-                ff_h264_hl_decode_mb(h);
+                gpujob_decode_mb(h);
 
             // FIXME optimal? or let mb_decode decode 16x32 ?
             if (ret >= 0 && FRAME_MBAFF) {
@@ -4391,7 +4854,7 @@ static int decode_slice_body(struct AVCodecContext *avctx, void *arg)
                 ret = ff_h264_decode_mb_cavlc(h);
 
                 if (ret >= 0)
-                    ff_h264_hl_decode_mb(h);
+                    gpujob_decode_mb(h);
                 h->mb_y--;
             }
 
@@ -4466,8 +4929,40 @@ static int decode_slice(struct AVCodecContext *avctx, void *arg)
     h->xbox_parallel_diagnostic.slice_calls++;
     return result;
 #else
-    return decode_slice_body(avctx, arg);
+    H264Context *h = *(void **)arg;
+    uint64_t started = __mftb();
+    int first = h->mb_x + h->mb_y * h->mb_width, mbs = h->gj_mbs;
+    int result = decode_slice_body(avctx, arg);
+    if (ff_h264_gpujob_slice_hook && (ff_h264_gpujob_mode & 8))
+        ff_h264_gpujob_slice_hook(h->gj_ctx, first, h->gj_mbs - mbs);
+    h->xbox_parallel_diagnostic.slice_ticks += __mftb() - started;
+    return result;
 #endif
+}
+
+/* Parse profile (timebase ticks): in avctx->execute, all slices summed, slowest slice per dispatch summed,
+ * dispatches, serial dispatches' slices. */
+uint64_t ff_h264_prof[8];
+
+static void prof_dispatch(H264Context *h, int count, uint64_t exec)
+{
+    uint64_t sum = 0, mx = 0;
+    int i;
+    for (i = 0; i < count; i++) {
+        FFH264ParallelDiagnostic *d = &h->thread_context[i]->xbox_parallel_diagnostic;
+        sum += d->slice_ticks;
+        ff_h264_prof[5] += d->mb_ticks;
+        ff_h264_prof[6] += d->job_ticks;
+        ff_h264_prof[7] += d->res_ticks;
+        d->mb_ticks = d->job_ticks = d->res_ticks = 0;
+        if (d->slice_ticks > mx)
+            mx = d->slice_ticks;
+        d->slice_ticks = 0;
+    }
+    ff_h264_prof[0] += exec;  /* [5..7]: mb decode, job fill, residual (in mb decode), all slices summed */
+    ff_h264_prof[1] += sum;
+    ff_h264_prof[2] += mx;
+    ff_h264_prof[3]++;
 }
 
 /**
@@ -4487,10 +4982,18 @@ static int execute_decode_slices(H264Context *h, int context_count)
         h->avctx->codec->capabilities & CODEC_CAP_HWACCEL_VDPAU)
         return 0;
     if (context_count == 1) {
+        uint64_t t0 = __mftb();
+        int r;
         h->xbox_parallel_diagnostic.serial_dispatches++;
-        return decode_slice(avctx, &h);
+        r = decode_slice(avctx, &h);
+        ff_h264_prof[4] += __mftb() - t0;
+        ff_h264_gpujob_count += h->gj_mbs;
+        h->gj_mbs = 0;
+        h->xbox_parallel_diagnostic.slice_ticks = 0;
+        return r;
     } else {
         unsigned participants = 0, concurrent = 0;
+        uint64_t t0;
         h->xbox_parallel_diagnostic.parallel_dispatches++;
         if ((unsigned)context_count > h->xbox_parallel_diagnostic.max_dispatch_contexts)
             h->xbox_parallel_diagnostic.max_dispatch_contexts = context_count;
@@ -4511,8 +5014,26 @@ static int execute_decode_slices(H264Context *h, int context_count)
             hx->x264_build        = h->x264_build;
         }
 
-        avctx->execute(avctx, decode_slice, h->thread_context,
-                       results, context_count, sizeof(void *));
+        {   /* largest slice (bytes) first: the workers take the slices in this order, so the long ones do not end last */
+            H264Context *order[32];
+            void *ctxs = h->thread_context;
+            if (context_count <= 32) {
+                for (i = 0; i < context_count; i++) {
+                    int j = i;
+                    for (; j > 0 && order[j - 1]->gb.size_in_bits < h->thread_context[i]->gb.size_in_bits; j--)
+                        order[j] = order[j - 1];
+                    order[j] = h->thread_context[i];
+                }
+                ctxs = order;
+            }
+            t0 = __mftb();
+            avctx->execute(avctx, decode_slice, ctxs, results, context_count, sizeof(void *));
+        }
+        prof_dispatch(h, context_count, __mftb() - t0);
+        for (i = 0; i < context_count; i++) {
+            ff_h264_gpujob_count += h->thread_context[i]->gj_mbs;
+            h->thread_context[i]->gj_mbs = 0;
+        }
         ff_xbox_slice_last_dispatch(avctx, &participants, &concurrent);
 #ifdef XDK_H264_STAGE_PROFILE
         for (i = 1; i < context_count; i++) {
@@ -4893,6 +5414,8 @@ again:
     }
     if (context_count && execute_decode_slices(h, context_count) < 0)
         damaged_slice = 1;
+    if (ff_h264_deblock_hook && !parse_extradata && h->cur_pic_ptr && h->current_slice > 1)
+        gpu_deblock_fixup(h);
 
 end:
     if (!parse_extradata)

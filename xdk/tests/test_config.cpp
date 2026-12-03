@@ -29,7 +29,7 @@ int main(void)
 {
     config c, loaded;
     config_load(&c);
-    assert(c.width == 1280 && c.height == 720 && c.fps == 60 && c.bitrate_kbps == 12000 && c.ui_layout==0);
+    assert(c.width == 1280 && c.height == 720 && c.fps == 60 && c.bitrate_kbps == 15000 && c.ui_layout==0);
     assert(c.artwork_cache_enabled && c.artwork_cache_mb==128);
     assert(writes == 0 && c.ui_motion && c.menu_sounds && c.menu_volume==18);
     const int refresh_values[]={0,125,250,1000,2000,3000,4000,5000,6000,7000,8000,9000,10000,15000,20000,30000,45000,60000};
@@ -115,7 +115,7 @@ int main(void)
     config reset=c;strcpy(reset.host_uuid,"stable-uuid");reset.mouse_hud=2;reset.stream_menu_style=1;reset.ui_motion=true;
     config before_reset=reset;std::string before_ini=ini;allow_write=false;
     assert(!config_reset_preferences(&reset) && !memcmp(&reset,&before_reset,sizeof(reset)) && ini==before_ini);allow_write=true;
-    assert(config_reset_preferences(&reset) && reset.bitrate_kbps==12000 && !reset.mouse_hud && !reset.stream_menu_style && reset.ui_motion && reset.menu_sounds && reset.menu_volume==18);
+    assert(config_reset_preferences(&reset) && reset.bitrate_kbps==15000 && !reset.mouse_hud && !reset.stream_menu_style && reset.ui_motion && reset.menu_sounds && reset.menu_volume==18);
     assert(!strcmp(reset.host,before_reset.host) && !strcmp(reset.host_uuid,"stable-uuid"));
     for(int hud=0;hud<3;hud++)for(int style=0;style<2;style++){
         reset.mouse_hud=hud;reset.stream_menu_style=style;assert(config_save(&reset));config_load(&loaded);
@@ -148,7 +148,7 @@ int main(void)
         assert(config_cycle_fps(fps[i], -1) == fps[(i+4)%5]);
         config_defaults(&c); c.fps = fps[i];
         assert(config_save(&c)); config_load(&loaded);
-        assert(loaded.fps == fps[i] && loaded.bitrate_kbps == 12000);
+        assert(loaded.fps == fps[i] && loaded.bitrate_kbps == 15000);
         assert(!loaded.stats_overlay && !loaded.diagnostic_log);
     }
     for(const char *bad:{"fps=0\n","fps=90\n","fps=invalid\n"}) {
@@ -177,8 +177,8 @@ int main(void)
     config_load(&c);
     assert(c.bitrate_kbps==35000 && config_video_preset(&c)==0);
     ini.clear();config_load(&c);
-    assert(c.fast_decode && c.renderer == 0 && c.vsync && c.slice_count == 0);
-    static const int modes[6][4]={{0,0,0,0},{1280,720,60,12000},{854,480,60,25000},{1280,720,60,18000},{1280,720,30,12000},{1920,1080,24,8000}};
+    assert(c.fast_decode && c.renderer == 0 && !c.vsync && c.slice_count == 0);
+    static const int modes[6][4]={{0,0,0,0},{1280,720,60,15000},{854,480,60,25000},{1280,720,60,18000},{1280,720,30,12000},{1920,1080,24,8000}};
     for (int preset=1;preset<CONFIG_PROFILE_WIRELESS;preset++) {
         c.fast_decode=false;c.renderer=2;c.vsync=false;c.image_quality=2;c.slice_count=16;
         config expected=c;
@@ -246,7 +246,7 @@ int main(void)
         assert(config_step_bitrate(rate,1)>=1000 && config_step_bitrate(rate,1)<=70000);
         assert(config_step_bitrate(rate,-1)>=1000 && config_step_bitrate(rate,-1)<=70000);
     }
-    config_defaults(&c);assert(!c.stats_overlay && c.fps==60 && c.bitrate_kbps==12000);
+    config_defaults(&c);assert(!c.stats_overlay && c.fps==60 && c.bitrate_kbps==15000);
     static const int hd_rates[]={10000,15000,18000,25000},max_rates[]={12000,16000,20000,25000};
     for(int family=0;family<2;family++) {
         config_apply_preset(&c,1);if(family){c.width=1920;c.height=1080;}
@@ -309,6 +309,6 @@ int main(void)
     assert(!strcmp(config_preset_name(CONFIG_PROFILE_1080_SMOOTH),"1080p (Experimental)"));
     assert(config_save(&c));config_load(&loaded);assert(config_video_preset(&loaded)==CONFIG_PROFILE_1080_SMOOTH);
     ini="stream_profile=smooth\nwidth=1280\nheight=720\nfps=60\nbitrate=18000\n";config_load(&c);assert(c.bitrate_kbps==18000 && config_video_preset(&c)==0);
-    config_apply_preset(&c,CONFIG_PROFILE_SMOOTH);assert(c.bitrate_kbps==12000 && c.fps==60);
+    config_apply_preset(&c,CONFIG_PROFILE_SMOOTH);assert(c.bitrate_kbps==15000 && c.fps==60);
     puts("PASS: old INI preservation, new defaults, save/load, bounds, preset isolation and custom values.");
 }

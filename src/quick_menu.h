@@ -27,7 +27,7 @@ static unsigned quick_pack(const struct quick_menu *q)
 static bool quick_step(struct quick_menu *q,struct pad pads[MAX_PADS],bool guide,int exit_mask,
                        bool *quit,bool *close_app,int *mouse_action,uint32_t clock)
 {
-    const int combo=BACK_FLAG|LS_CLK_FLAG;int owner=-1;
+    const int combo=BACK_FLAG|PLAY_FLAG; /* Back + Start */int owner=-1;
     q->refresh_request=false;
     /* The full exit chord remains authoritative on every page. */
     for(int i=0;i<MAX_PADS;i++)if(pads[i].present && !guide &&

@@ -18,6 +18,7 @@ struct video_options {
     bool fast_decode;   /* On/Off; fixed for this streaming session */
     int renderer;       /* enum video_renderer */
     bool vsync;         /* GPU renderer: flip on vertical blank (no tearing) */
+    int tear_limit;     /* own decoder, vsync off: present threshold percent, 0 = immediate */
     bool stats_overlay; /* SDK panel; updated at 1 Hz, disabled by default */
     int target_fps;
     int bitrate_kbps;

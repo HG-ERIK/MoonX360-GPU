@@ -12,11 +12,14 @@
  * first frames of a stream (moonlight\capture.bin), and the decoder benchmark
  * that replays that recording with and without the VMX code.
  */
+#include <algorithm>
 #include "xdk.h"
 #include "../../src/video_viewport.h"
 #include "../../src/video_h264_diagnostic.h"
 #include "../../src/h264_reference_policy.h"
 #include "../../src/performance.h"
+#include "gpu_deblock.h"
+#include "gpu_idct.h"
 
 #include <malloc.h>
 #include <limits.h>
@@ -55,11 +58,23 @@
 #define XDK_H264_NO_RFI 0
 #endif
 
+extern int LiTestVideoDropPermille;      /* moonlight-common-c (C++): test packet drop per 1000 */
+static int test_cut_permille;           /* test: P pictures per 1000 that lose their last slice */
+static int test_fallback_after;         /* test: switch to FFmpeg after this many decoded pictures */
+static volatile bool own_stop, own_exited;  /* the decoder thread asks the own render loop to end (fallback) */
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/log.h>
 #include "../ffmpeg_xbox/h264_parallel_diagnostic.h"
 extern AVCodec ff_h264_decoder;
+extern int ff_h264_gpujob_mode;     /* h264.c: GPU decoder groundwork (M0) */
+void ff_h264_gpujob_reset(void);
+extern uint64_t ff_h264_prof[8];
+extern long ff_h264_gpujob_count;
+extern volatile long ff_h264_gpujob_bad;
+extern int ff_h264_slice_contexts;        /* h264.c: slice contexts (0 = one per thread) */
+void ff_h264_gpujob_picture(uint32_t out[12]);
+void ff_h264_gpujob_model_edges(void);
 #if XDK_SLICE_DISPATCH_BATCHED
 int ff_xbox_slice_dispatch_version(void);
 #endif
@@ -491,8 +506,91 @@ void video_xdk_init(void)
     selftest_report = NULL;
 }
 
+#ifndef XDK_GPU_DEBLOCK
+#define XDK_GPU_DEBLOCK 0
+#endif
+/* Fast Decode decodes the slices in parallel; with this the deblocking then runs on the GPU (gpu_deblock.cpp)
+ * instead of being skipped. */
+static bool gpu_deblock_request = XDK_GPU_DEBLOCK != 0;
+static bool gpu_edges_request;              /* the GPU computes the edges from FFmpeg's GpuJobMb records */
+static bool gpu_deblock_on;                 /* the open decoder records edges for gpu_deblock_frame() */
+static struct gpu_deblock_times gpu_deblock_sum;
+static unsigned gpu_deblock_count, gpu_deblock_skipped;
+static int gpu_mc_first_picture = -1;          /* test: first picture where the GPU MC differed */
+static int gpu_in_max_levels;
+
+static void gpu_deblock_log(const char *what)
+{
+    if (!gpu_deblock_count) return;
+    double n = gpu_deblock_count;
+    vlog("[GPU DEBLOCK] %s %u pictures (%u without edges): jobs %.2f, copy in %.2f, GPU %.2f, copy out %.2f ms; "
+         "steps %.0f, jobs luma %.0f chroma %.0f\n", what, gpu_deblock_count, gpu_deblock_skipped,
+         gpu_deblock_sum.jobs_ms / n, gpu_deblock_sum.copy_in_ms / n, gpu_deblock_sum.gpu_ms / n, gpu_deblock_sum.copy_out_ms / n,
+         gpu_deblock_sum.steps / n, gpu_deblock_sum.luma_jobs / n, gpu_deblock_sum.chroma_jobs / n);
+    memset(&gpu_deblock_sum, 0, sizeof(gpu_deblock_sum));
+    gpu_deblock_count = gpu_deblock_skipped = 0;
+}
+
+/* After each decode call: deblocks the picture FFmpeg just decoded before the next one can reference it. */
+/* Own GPU decoder (docs/GPU_DECODER_PLAN.md), live: FFmpeg only parses, the GPU builds every picture into its plane
+ * sets and the render thread shows the newest straight from them. Always on: there is no FFmpeg decoding fallback. */
+static bool use_owndec, own_have;
+static int gpu_last_unsupported;
+
+static bool storage_has(const char *name)
+{
+    char *f = storage_read(name, NULL);
+    free(f);
+    return f != NULL;
+}
+
+static bool own_requested(void)
+{
+    return true;
+}
+
+/* After each open_h264 in the own mode: the IDCT lists and the parse-only mode. */
+static bool own_attach(void)
+{
+    unsigned rb;
+    if (!gpu_deblock_on || !gpu_idct_open(vid_w, vid_h))
+        return false;
+    const void *res = gpu_idct_residual(&rb);   /* sets rb: must run before rb is read */
+    gpu_deblock_set_residual(res, rb);
+    gpu_deblock_set_full(true);
+    gpu_deblock_set_early(true);            /* each slice's IDCT and MC start when the slice is parsed */
+    ff_h264_gpujob_mode = 2 | 8;
+    return true;
+}
+
+static void gpu_deblock_after_decode(int ret)
+{
+    struct gpu_deblock_times t;
+    if (!gpu_deblock_on) return;
+    if (ret < 0) { gpu_deblock_discard(); return; }
+    if (!gpu_deblock_frame(&t)) return;
+    gpu_deblock_count++;
+    if (!t.luma_jobs && !t.chroma_jobs) gpu_deblock_skipped++;
+    gpu_deblock_sum.jobs_ms += t.jobs_ms; gpu_deblock_sum.copy_in_ms += t.copy_in_ms;
+    gpu_deblock_sum.gpu_ms += t.gpu_ms; gpu_deblock_sum.copy_out_ms += t.copy_out_ms;
+    gpu_deblock_sum.steps += t.steps; gpu_deblock_sum.luma_jobs += t.luma_jobs; gpu_deblock_sum.chroma_jobs += t.chroma_jobs;
+    for (int k = 0; k < 4; k++) gpu_deblock_sum.stage_ms[k] += t.stage_ms[k];
+    gpu_deblock_sum.mc_jobs += t.mc_jobs; gpu_deblock_sum.mc_ms += t.mc_ms;
+    if (t.mc_wrong && gpu_mc_first_picture < 0) {
+        gpu_mc_first_picture = (int)gpu_deblock_count - 1;
+        gpu_deblock_sum.mc_first = t.mc_first;
+    }
+    gpu_deblock_sum.mc_wrong += t.mc_wrong;
+    gpu_last_unsupported = t.in_bad;
+    gpu_deblock_sum.in_jobs += t.in_jobs; gpu_deblock_sum.in_bad += t.in_bad;
+    gpu_deblock_sum.in_levels += t.in_levels;
+    gpu_deblock_sum.in_ms += t.in_ms; gpu_deblock_sum.recjobs_ms += t.recjobs_ms; gpu_deblock_sum.mcjobs_ms += t.mcjobs_ms;
+    if (t.in_levels > gpu_in_max_levels) gpu_in_max_levels = t.in_levels;
+}
+
 static AVCodecContext *open_h264(int width, int height, int threads, bool fast_decode)
 {
+    bool gpu = (gpu_deblock_request && fast_decode) || use_owndec;
 #if XDK_SLICE_DISPATCH_BATCHED
     if (ff_xbox_slice_dispatch_version()!=2) return NULL;
 #endif
@@ -501,7 +599,7 @@ static AVCodecContext *open_h264(int width, int height, int threads, bool fast_d
     if (c == NULL)
         return NULL;
     c->flags |= CODEC_FLAG_LOW_DELAY;
-    if (h264_reference_fast_flag(XDK_H264_REFERENCE_MODE,h264_diagnostic.fast_flag,fast_decode))
+    if (!gpu && h264_reference_fast_flag(XDK_H264_REFERENCE_MODE,h264_diagnostic.fast_flag,fast_decode))
         c->flags2 |= CODEC_FLAG2_FAST;
     else c->flags2 &= ~CODEC_FLAG2_FAST;
     /* This fork only tracks incomplete macroblocks when error recognition is on. */
@@ -517,15 +615,35 @@ static AVCodecContext *open_h264(int width, int height, int threads, bool fast_d
     c->pix_fmt = AV_PIX_FMT_YUV420P;
     c->skip_loop_filter = (enum AVDiscard)h264_reference_filter(XDK_H264_REFERENCE_MODE,fast_decode,false,
                                                 AVDISCARD_DEFAULT,AVDISCARD_NONREF,AVDISCARD_ALL);
+    if (gpu) c->skip_loop_filter = AVDISCARD_DEFAULT;
+    if (use_owndec)
+        ff_h264_slice_contexts = 16;    /* all slices of a picture in one dispatch (parse only, no loop filter) */
     if (avcodec_open2(c, &ff_h264_decoder, NULL) < 0) {
         av_free(c);
         return NULL;
+    }
+    if (gpu) {
+        gpu_deblock_on = gpu_deblock_open(width, height, gpu_edges_request || use_owndec);
+        vlog("[GPU DEBLOCK] %s for %dx%d\n", gpu_deblock_on ? (gpu_edges_request ? "on, edges on the GPU" : "on") :
+             "could not start, loop filter skipped", width, height);
+        if (!gpu_deblock_on || gpu_edges_request || use_owndec) c->skip_loop_filter = AVDISCARD_ALL;
     }
     return c;
 }
 
 static void close_h264(AVCodecContext **c)
 {
+    if (use_owndec) {
+        ff_h264_gpujob_mode = 0;
+        ff_h264_slice_contexts = 0;
+        gpu_deblock_set_early(false);
+        gpu_idct_close();
+    }
+    if (gpu_deblock_on) {
+        gpu_deblock_log("last");
+        gpu_deblock_close();
+        gpu_deblock_on = false;
+    }
     if (*c) {
         plat_shutdown_stage("H.264 avcodec_close begin\n");
         avcodec_close(*c);
@@ -705,7 +823,7 @@ static DWORD present_video(D3DDevice *d,D3DTexture **planes,int cached_slot,
         if(!freeze_first_present)
             plat_diagnostics_checkpoint("[FREEZE] first video Present entered\n");
         video_progress_note(VP_PRESENT_CALLED);
-        d->Present(NULL,NULL,NULL,NULL);
+        gfx_plain_present(d);
         if(picture & 1)idr_present_calls++; /* CPU Present call, not scanout proof */
         /* Every call consumed a newly selected slot, even when a resize or
          * cached-to-legacy switch restarted that slot's local serial. */
@@ -826,6 +944,412 @@ static bool draw_frame(int slot)
     return last_present_shown;
 }
 
+static void own_draw(D3DDevice *d, void *tx[3], int w, int h)
+{
+    int bw, bh, left, top, right, bottom;
+    float coefficients[4], texel[4] = { 1.0f / w, 1.0f / h, 0, 0 };
+    gfx_backbuffer_size(&bw, &bh);
+    video_yuv_coefficients(options.color_space, coefficients);
+    d->SetPixelShaderConstantF(0, coefficients, 1);
+    d->SetPixelShaderConstantF(1, texel, 1);
+    for (int i = 0; i < 3; i++) d->SetTexture(i, (D3DTexture *)tx[i]);
+    video_fit_rect(w, h, bw, bh, &left, &top, &right, &bottom);
+    gfx_draw_rect(d, GFX_SHADER_YUV_FAST, (float)left * GFX_WIDTH / bw, (float)top * GFX_HEIGHT / bh,
+                  (float)right * GFX_WIDTH / bw, (float)bottom * GFX_HEIGHT / bh);
+    for (int i = 0; i < 3; i++) d->SetTexture(i, NULL);
+}
+
+/* Latency chain of the own GPU decoder, per picture: first packet, last packet, parse done, GPU done (decoder
+ * thread), Present returned, and when it shows (swap callback: its vblank, or at once with an immediate flip). */
+struct own_times { uint64_t first, last, parse, gpu, start; };
+static struct own_times own_new;            /* the newest decoded picture */
+static volatile LONG own_seq;               /* bumped after own_new is written */
+static int compare_u32(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* Stages (us): last->parse, parse->gpu, gpu->present, present->visible, last->visible, first->visible. */
+static const char *own_chain_names[6] = { "first->last", "last->parse", "parse->gpu", "gpu->present",
+                                          "present->visible", "FIRST->VISIBLE" };
+
+static void own_chain_text(char line[400], uint32_t (*s)[512], int n, const char **names)
+{
+    int used = sprintf(line, "chain %d pictures, median/p95 ms:", n);
+    for (int k = 0; k < 6; k++) {
+        qsort(s[k], n, sizeof(uint32_t), compare_u32);
+        used += sprintf(line + used, " %s %.1f/%.1f", names[k], s[k][n / 2] / 1000.0, s[k][(n * 95) / 100] / 1000.0);
+    }
+}
+
+static void own_chain_log(uint32_t (*s)[512], int n)
+{
+    char line[400];
+    own_chain_text(line, s, n, own_chain_names);
+    vlog("video: %s\n", line);
+}
+
+/* Latency chain (bench rows and the live own decoder): a thread waits on each picture's fence after its Present
+ * (the swap: at the vblank, or at once with an immediate flip) and stamps the time, so no decoding or drawing
+ * thread waits for the display. */
+static struct { DWORD fence, dfence; uint64_t t[5], p0; LONG sw; bool ahead; } chain_q[64];
+/* Present call to the draw done on the GPU; the call itself; the mean draw time with and without the next
+ * picture's passes already in the ring */
+static uint32_t chain_drawn[512], chain_call[512];
+static uint64_t chain_ahead_sum[2];
+static uint32_t chain_ahead_n[2];
+static volatile LONG chain_in, chain_out;
+static uint32_t chain_s[6][512];
+static volatile LONG chain_n;
+static HANDLE chain_sem;
+
+/* Live: the swap callback (the GPU reached the swap) tells on which vblank the picture shows, or that it flipped
+ * at once (sw_imm, tear line at sw_pct % of the scan-out). Items with sw >= 0 use it instead of the fence time. */
+static struct { uint64_t t; DWORD last, show, pct; } sw_q[64];
+static volatile LONG sw_n, sw_imm, sw_pct;
+
+static void WINAPI own_swap(D3DSWAPDATA *s)
+{
+    LONG i = sw_n & 63;
+    sw_q[i].t = LiGetMicroseconds();
+    sw_q[i].last = s->LastVBlank;
+    sw_q[i].show = s->SwapVBlank;
+    sw_q[i].pct = s->PercentScanned;
+    InterlockedIncrement(&sw_n);
+}
+
+/* Vsync: the vblank interrupt's time, so the render thread presents just before the next vblank. */
+static volatile uint64_t vb_last, vb_first;
+static volatile LONG vb_n;
+static void WINAPI own_vblank(D3DVBLANKDATA *)
+{
+    uint64_t now = LiGetMicroseconds();
+    if (!vb_n) vb_first = now;
+    vb_last = now;
+    InterlockedIncrement(&vb_n);
+}
+
+static DWORD WINAPI chain_watch(LPVOID)
+{
+    for (;;) {
+        WaitForSingleObject(chain_sem, INFINITE);
+        LONG k = chain_out;
+        if (!chain_q[k & 63].fence)
+            return 0;                           /* fence 0: stop */
+        if (chain_q[k & 63].dfence) D3DDevice_BlockOnFence(chain_q[k & 63].dfence);
+        uint64_t drawn = LiGetMicroseconds();
+        D3DDevice_BlockOnFence(chain_q[k & 63].fence);
+        uint64_t vis = LiGetMicroseconds(), *t = chain_q[k & 63].t;
+        LONG sw = chain_q[k & 63].sw;
+        for (int w = 0; sw >= 0 && sw_n <= sw && w < 50; w++)
+            Sleep(1);
+        if (sw >= 0 && sw_n > sw) {
+            const DWORD T = 16683;                  /* us per refresh at 59.94 Hz */
+            DWORD last = sw_q[sw & 63].last, show = sw_q[sw & 63].show, pct = sw_q[sw & 63].pct;
+            vis = sw_q[sw & 63].t;
+            if ((LONG)(show - last) > 0)
+                vis += (show - last - 1) * T + (100 - pct) * T / 100;
+            else if (chain_n < 512) {
+                sw_imm++;
+                sw_pct += pct;
+            }
+        }
+        if (chain_n < 512) {
+            uint64_t v[6] = { t[1] - t[0], t[2] - t[1], t[3] - t[2], t[4] - t[3], vis - t[4], vis - t[0] };
+            for (int j = 0; j < 6; j++) chain_s[j][chain_n] = (uint32_t)v[j];
+            uint64_t p0 = chain_q[k & 63].p0;
+            chain_drawn[chain_n] = (uint32_t)(drawn - p0);
+            chain_ahead_sum[chain_q[k & 63].ahead] += drawn - p0;
+            chain_ahead_n[chain_q[k & 63].ahead]++;
+            chain_call[chain_n] = (uint32_t)(t[4] - p0);
+            if (++chain_n == 512) {
+                std::sort(chain_drawn, chain_drawn + 512);
+                std::sort(chain_call, chain_call + 512);
+                vlog("video: present call to draw done median/p95/max %.1f/%.1f/%.1f ms (mean %.1f ms with the next picture's "
+                     "passes ahead x%u, %.1f ms without x%u); present call %.1f/%.1f/%.1f ms\n",
+                     chain_drawn[256] / 1000.0, chain_drawn[486] / 1000.0, chain_drawn[511] / 1000.0,
+                     chain_ahead_n[1] ? chain_ahead_sum[1] / 1000.0 / chain_ahead_n[1] : -1.0, chain_ahead_n[1],
+                     chain_ahead_n[0] ? chain_ahead_sum[0] / 1000.0 / chain_ahead_n[0] : -1.0, chain_ahead_n[0],
+                     chain_call[256] / 1000.0, chain_call[486] / 1000.0, chain_call[511] / 1000.0);
+                chain_ahead_sum[0] = chain_ahead_sum[1] = 0;
+                chain_ahead_n[0] = chain_ahead_n[1] = 0;
+            }
+        }
+        InterlockedIncrement(&chain_out);
+    }
+}
+
+static void own_render_loop(void)
+{
+    LONG seen = own_seq;
+    /* A Present before N % of the scan-out flips at once (tear line at that scan line) instead of waiting for the
+     * vblank. V-Sync on = threshold 30: the best stable present path today (0.6% of pictures tear, ~10 ms over no
+     * vsync). Full vsync (threshold 0) costs ~19 ms, and the async-swap vsync that would be tear-free at ~30 ms
+     * still shows speckles and a pink tint (own-async.on), so 30 stays until that is fixed. V-Sync off = the
+     * "Tear limit" setting (30/60/90, 0 = immediate). own-flip.txt = N overrides both (test). */
+    char *flip = storage_read("own-flip.txt", NULL);
+    DWORD threshold = flip ? (DWORD)atoi(flip) : options.vsync ? 30 : (DWORD)options.tear_limit;
+    bool forced = flip != NULL || threshold != 0;
+    free(flip);
+    uint64_t last_present = 0;
+    LONG presents = 0;
+    bool bar = storage_has("own-bar.on");       /* test: a bar that moves with each new picture (tears on capture) */
+    bool clock = storage_has("own-clock.on");   /* test: this console's clock as squares (capture card delay) */
+    uint64_t clock_log = 0;
+    int bar_w, bar_h;
+    gfx_backbuffer_size(&bar_w, &bar_h);
+    D3DDevice *d0 = gfx_begin();
+    if (forced)
+        d0->SetRenderState(D3DRS_PRESENTINTERVAL, D3DPRESENT_INTERVAL_ONE);
+    d0->SetRenderState(D3DRS_PRESENTIMMEDIATETHRESHOLD, threshold);
+    d0->SetSwapCallback(own_swap);
+    /* Vsync without a threshold uses asynchronous swaps: the flip happens at the vblank without the GPU waiting
+     * for it, so the vsync wait does not hold up the decoder's passes and the next draw behind the swap (live:
+     * 0 tears, every picture shown, FIRST->VISIBLE about 30/40 ms against 39/54 with the GPU waiting). Own
+     * front buffers, each picture resolved into a free one and swapped; a buffer is reused
+     * only when at most one swap waits (one on screen, one queued, one being drawn). Test only (own-async.on):
+     * live it showed white speckles and, after long still scenes, a pink tint.
+     * own-pace.txt (test): present at a time locked to when the pictures get ready (90th percentile of their phase
+     * against the vblanks, plus a guard), the value is the GPU margin before the vblank in microseconds. Live it
+     * saved ~1 ms median but dropped pictures (repeats), so it is off by default. */
+    bool vsync_full = forced && threshold == 0;
+    char *pace = storage_read("own-pace.txt", NULL);
+    int64_t margin = pace ? atoi(pace) : -1;
+    free(pace);
+    bool paced = vsync_full && margin >= 0;
+    static IDirect3DTexture9 *async_fb[3];
+    DWORD async_fence[3] = { 0, 0, 0 };        /* a fence after each buffer's last swap */
+    int async_i = 0;
+    bool async_swap = vsync_full && storage_has("own-async.on");   /* test: speckles and a pink tint live */
+    for (int i = 0; async_swap && i < 3; i++)
+        if (!async_fb[i] && FAILED(d0->CreateTexture(bar_w, bar_h, 1, 0, D3DFMT_LE_X8R8G8B8, 0, &async_fb[i], NULL))) {
+            vlog("video: own decoder: async front buffer %d failed\n", i);
+            async_swap = false;
+        }
+    if (async_swap)
+        d0->SetSwapMode(TRUE);
+    int64_t ph_d[64], ph_ref = 0;
+    int ph_n = 0;
+    int64_t last_cut = 0;              /* one present per refresh: the next cut follows the last, even if late */
+    vb_n = 0;
+    if (paced)
+        d0->SetVerticalBlankCallback(own_vblank);
+    gfx_end();
+    vlog("video: own decoder present: vsync %d, threshold %u\n", forced || options.vsync, threshold);
+    Sleep(100);                                 /* nothing presented meanwhile: the next swap is presents 0 */
+    sw_n = sw_imm = sw_pct = 0;
+    chain_in = chain_out = chain_n = 0;
+    chain_sem = CreateSemaphore(NULL, 0, 64, NULL);
+    HANDLE watch = CreateThread(NULL, 0, chain_watch, NULL, 0, NULL);
+    while (running && !own_stop) {
+        if (paced && vb_n > 1) {
+            int64_t T = (int64_t)(vb_last - vb_first) / (vb_n - 1), base = (int64_t)vb_first;
+            int64_t now = (int64_t)LiGetMicroseconds(), cut;
+            bool irregular = false;             /* ready phases spread over a third of a refresh: host not steady */
+            if (ph_n >= 16) {
+                int64_t d[64];
+                int m = ph_n < 64 ? ph_n : 64;
+                memcpy(d, ph_d, m * sizeof(d[0]));
+                std::sort(d, d + m);
+                irregular = d[m * 9 / 10] - d[m / 10] > T / 3;
+            }
+            if (ph_n < 16 || irregular) {       /* the next vblank the GPU can make: every picture is shown */
+                last_cut = 0;
+                cut = vb_last + T - margin;
+                while (cut < now) cut += T;
+            } else {
+                int64_t d[64];
+                int m = ph_n < 64 ? ph_n : 64;
+                memcpy(d, ph_d, m * sizeof(d[0]));
+                std::sort(d, d + m);
+                int64_t phase = ((ph_ref + d[m * 9 / 10] + 1000) % T + T) % T;
+                int64_t from = last_cut ? last_cut + T / 2 : now;
+                cut = base + phase + ((from - base - phase) / T + 1) * T;
+                last_cut = cut;
+                int64_t v = base + ((cut - base) / T + 1) * T;      /* the vblank after the cut */
+                /* present as late as still makes the target vblank: late pictures get the most slack */
+                cut = (v - cut < margin ? v + T : v) - margin;
+            }
+            uint64_t ucut = (uint64_t)cut, unow;
+            while ((unow = LiGetMicroseconds()) + 2500 < ucut)
+                Sleep(1);
+            while (LiGetMicroseconds() < ucut)
+                YieldProcessor();
+        } else
+            WaitForSingleObject(frame_event, 16);
+        if (!running || own_stop)
+            break;
+        if (gfx_system_ui_active()) {
+            gfx_present_system_ui();
+            presents++;
+            continue;
+        }
+        /* No new picture: redraw (menu, mouse) only every 100 ms, so a queued repeat Present never takes the next
+         * vblank from a picture that arrives just after it. */
+        if (own_have && own_seq == seen && LiGetMicroseconds() - last_present < 100000)
+            continue;
+        last_present = LiGetMicroseconds();
+        if (async_swap) {                       /* the next front buffer is free once at most one swap waits */
+            D3DSWAP_STATUS st;
+            for (d0->QuerySwapStatus(&st); st.EnqueuedCount >= 1; d0->QuerySwapStatus(&st))
+                Sleep(0);
+        }
+        D3DDevice *d = gfx_begin();
+        uint8_t *planes[3];
+        int pitch[3];
+        void *tx[3];
+        d->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1.0f, 0);
+        LONG seq = own_seq;
+        struct own_times t = own_new;
+        bool have = own_have && gpu_deblock_planes(planes, pitch, tx);
+        bool fresh = have && seq != seen && seq == own_seq;     /* first Present of a new picture */
+        if (have) {
+            own_draw(d, tx, vid_w, vid_h);
+            stats.rendered++;
+            if (bar) {
+                D3DRECT r = { (seq * 24) % (bar_w - 16), 0, 0, bar_h };
+                r.x2 = r.x1 + 16;
+                d->Clear(1, &r, D3DCLEAR_TARGET, 0xffff00ff, 1.0f, 0);
+            }
+            if (clock) {                        /* as tests/e2e/clock.html, two rows from 70 percent of the height */
+                uint64_t us = LiGetMicroseconds();
+                DWORD v = (DWORD)(us / 1000) & 0xffffff;
+                int sq = bar_w / 28, y0 = bar_h * 7 / 10;
+                D3DRECT band = { 0, y0 - sq, bar_w, y0 + sq * 4 };
+                d->Clear(1, &band, D3DCLEAR_TARGET, 0xff000000, 1.0f, 0);
+                for (int row = 0; row < 2; row++)
+                    for (int k = 0; k < 26; k++)
+                        if (k == 0 || k == 25 || ((v >> (24 - k)) & 1)) {
+                            D3DRECT c = { (1 + k) * sq, y0 + row * sq * 2, (2 + k) * sq, y0 + row * sq * 2 + sq };
+                            d->Clear(1, &c, D3DCLEAR_TARGET, 0xffffffff, 1.0f, 0);
+                        }
+                if (us - clock_log > 100000) {  /* the same clock over xbdm, to sync it with the capture PC */
+                    char line[48];
+                    _snprintf(line, sizeof(line), "CLK %lu\n", (unsigned long)(LiGetMicroseconds() / 1000 & 0xffffff));
+                    OutputDebugStringA(line);
+                    clock_log = us;
+                }
+            }
+        }
+        gfx_mouse_draw(d);
+        gfx_stream_menu_draw(d, stats.decoded, stats.rendered, stats.dropped, stats.avg_decode_us, options.stats_overlay);
+        if (gfx_launch_pending())
+            gfx_launch_draw(d, have);
+        long next_mbs = ff_h264_gpujob_count, all_mbs = (long)((vid_w + 15) / 16) * ((vid_h + 15) / 16);
+        bool ahead = next_mbs > 0 && next_mbs < all_mbs;   /* the next picture is being parsed: its passes are queued */
+        DWORD dfence = fresh ? d->InsertFence() : 0;
+        uint64_t p0 = LiGetMicroseconds();
+        if (async_swap) {
+            /* EnqueuedCount only counts swaps whose earlier GPU work is done, so with the GPU behind it can read 0
+             * while this buffer is still on screen (live: white speckles). This buffer was swapped 3 pictures ago
+             * and is free once the swap after it has flipped: the GPU passed that swap (its fence) and at most the
+             * newest swap still waits, if the GPU passed that one too. */
+            int s1 = (async_i + 1) % 3, s2 = (async_i + 2) % 3;     /* the swaps 2 and 1 pictures ago */
+            if (async_fence[s1])
+                d->BlockOnFence(async_fence[s1]);
+            D3DSWAP_STATUS st;
+            for (;;) {
+                d->QuerySwapStatus(&st);
+                DWORD waiting = async_fence[s2] && !d->IsFencePending(async_fence[s2]) ? 1 : 0;
+                if (st.EnqueuedCount <= waiting)
+                    break;
+                Sleep(0);
+            }
+            d->Resolve(D3DRESOLVE_RENDERTARGET0, NULL, async_fb[async_i], NULL, 0, 0, NULL, 0.0f, 0, NULL);
+            d->Swap(async_fb[async_i], NULL);
+            async_fence[async_i] = d->InsertFence();
+            async_i = (async_i + 1) % 3;
+        } else
+            gfx_plain_present(d);
+        presents++;
+        DWORD fence = fresh ? d->InsertFence() : 0;
+        gfx_end();
+        if (fresh && paced && vb_n > 1) {      /* the picture's ready phase against the vblanks */
+            int64_t T = (int64_t)(vb_last - vb_first) / (vb_n - 1);
+            int64_t ph = (((int64_t)t.gpu - (int64_t)vb_first) % T + T) % T;
+            if (!ph_n) ph_ref = ph;
+            int64_t dd = ((ph - ph_ref) % T + T + T / 2) % T - T / 2;   /* -T/2 .. T/2 around the reference */
+            ph_d[ph_n++ & 63] = dd;
+            if (ph_n == 64)
+                vlog("video: vsync refresh period %d us, GPU margin %d us\n", (int)T, (int)margin);
+            if ((ph_n & 63) == 0) {             /* follow the drift: re-centre on the median */
+                int64_t s2[64];
+                memcpy(s2, ph_d, sizeof(s2));
+                std::sort(s2, s2 + 64);
+                ph_ref = ((ph_ref + s2[32]) % T + T) % T;
+                for (int k = 0; k < 64; k++) ph_d[k] -= s2[32];
+            }
+        }
+        if (fresh) {
+            /* picture spacing at arrival (first packet), after parsing and at present: gaps over 1.5 frames, pairs
+             * under half a frame and skipped pictures (seq jumps), per 600 pictures */
+            static uint64_t prev[3];
+            static unsigned gaps[3], close[3], n, skipped, waits, wait_max, slow, slow_max;
+            unsigned wait = (unsigned)(t.start - t.last), dec = (unsigned)(t.parse - t.start);
+            if (wait > 4000) waits++;
+            if (wait > wait_max) wait_max = wait;
+            if (dec > 16700) slow++;
+            if (dec > slow_max) slow_max = dec;
+            uint64_t now3[3] = { t.first, t.parse, LiGetMicroseconds() };
+            if (n++ && seq - seen > 1) skipped += seq - seen - 1;
+            for (int k = 0; k < 3; k++) {
+                uint64_t dt = now3[k] - prev[k];
+                if (n > 1 && dt > 25000) gaps[k]++;
+                if (n > 1 && dt < 8300) close[k]++;
+                prev[k] = now3[k];
+            }
+            if (n == 601) {
+                vlog("video: spacing per 600 pictures: gaps >25 ms arrival %u parse %u present %u, under 8.3 ms arrival %u "
+                     "parse %u present %u, pictures never presented %u; queue wait >4 ms %u (max %.1f), parse >16.7 ms %u (max %.1f)\n",
+                     gaps[0], gaps[1], gaps[2], close[0], close[1], close[2], skipped, waits, wait_max / 1000.0, slow,
+                     slow_max / 1000.0);
+                waits = wait_max = slow = slow_max = 0;
+                memset(gaps, 0, sizeof(gaps)); memset(close, 0, sizeof(close)); skipped = 0; n = 1;
+            }
+            seen = seq;
+            if (chain_in - chain_out < 63) {
+                uint64_t tt[5] = { t.first, t.last, t.parse, t.gpu, LiGetMicroseconds() };
+                chain_q[chain_in & 63].fence = fence;
+                chain_q[chain_in & 63].p0 = p0;
+                chain_q[chain_in & 63].dfence = dfence;
+                chain_q[chain_in & 63].ahead = ahead;
+                chain_q[chain_in & 63].sw = presents - 1;
+                memcpy(chain_q[chain_in & 63].t, tt, sizeof(tt));
+                InterlockedIncrement(&chain_in);
+                ReleaseSemaphore(chain_sem, 1, NULL);
+            }
+        }
+        if (chain_n == 512) {
+            own_chain_log(chain_s, 512);
+            vlog("video: flipped at once (tear) %ld of 512, tear line avg %ld percent of the scan-out (threshold %u)\n",
+                 sw_imm, sw_imm ? sw_pct / sw_imm : 0, threshold);
+            sw_imm = sw_pct = 0;
+            chain_n = 0;
+        }
+    }
+    chain_q[chain_in & 63].fence = 0;               /* stop the watcher after the queued pictures */
+    InterlockedIncrement(&chain_in);
+    ReleaseSemaphore(chain_sem, 1, NULL);
+    WaitForSingleObject(watch, 5000);
+    CloseHandle(watch);
+    CloseHandle(chain_sem);
+    d0 = gfx_begin();
+    d0->SetRenderState(D3DRS_PRESENTIMMEDIATETHRESHOLD, 0);
+    d0->SetRenderState(D3DRS_PRESENTINTERVAL, options.vsync ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE);
+    d0->SetSwapCallback(NULL);
+    d0->SetVerticalBlankCallback(NULL);
+    if (async_swap) {                           /* back to the device's own front buffer */
+        D3DSWAP_STATUS st;
+        for (d0->QuerySwapStatus(&st); st.EnqueuedCount; d0->QuerySwapStatus(&st))
+            Sleep(1);
+        d0->SetSwapMode(FALSE);
+        gfx_plain_present(d0);
+    }
+    gfx_end();
+    own_exited = true;
+}
+
 /* One wake can present video OR the idle opening, never both. A decoded frame
  * can become READY after a timeout, including while the opening is drawing. */
 static void render_tick(DWORD wake)
@@ -876,6 +1400,8 @@ static DWORD WINAPI render_main(LPVOID arg)
     d->SetPixelShaderConstantF(0, coefficients, 1);
     d->SetRenderState(D3DRS_PRESENTINTERVAL, options.vsync ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE);
     gfx_end();
+    if (use_owndec)
+        own_render_loop();
 
     while (running) {
         DWORD wake=WaitForSingleObject(frame_event, gfx_system_ui_active()?16:32);
@@ -1020,6 +1546,13 @@ static void log_stats(void)
          (stats.rendered - stats_last.rendered) * 1000.0 / dt,
          decoded ? decode_us_sum / 1000.0 / decoded : 0.0, stats.avg_render_us / 1000.0,
          stats.dropped - stats_last.dropped, stats.decode_errors - stats_last.decode_errors);
+    static DWORD mem_last;
+    if (now - mem_last >= 60000) {             /* once a minute: free memory (leak check on long streams) */
+        MEMORYSTATUS ms;
+        GlobalMemoryStatus(&ms);
+        vlog("memory: %u KB free of %u KB\n", (unsigned)(ms.dwAvailPhys / 1024), (unsigned)(ms.dwTotalPhys / 1024));
+        mem_last = now;
+    }
     stats_last = stats;
     stats_last_ms = now;
     decode_us_sum = 0;
@@ -1040,8 +1573,8 @@ static bool capture_file_exists(void)
 
 static void capture_start(void)
 {
-    /* Only allocate 40 MB and record when explicitly armed from the benchmark menu. */
-    if (!cap_armed || storage_dir() == NULL || capture_file_exists())
+    /* Only allocate 40 MB and record when explicitly armed from the benchmark menu (or capture-arm.on, test). */
+    if ((!cap_armed && !storage_has("capture-arm.on")) || storage_dir() == NULL || capture_file_exists())
         return;
     cap_armed = false;
     cap_buf = (uint8_t *)malloc(CAPTURE_MAX);
@@ -1049,6 +1582,7 @@ static void capture_start(void)
     cap_frames = 0;
 }
 
+static void capture_finish(void);
 static void capture_frame(const uint8_t *data, int len)
 {
     if (cap_buf == NULL || cap_frames >= CAPTURE_FRAMES || cap_len + 4 + len > CAPTURE_MAX)
@@ -1056,7 +1590,8 @@ static void capture_frame(const uint8_t *data, int len)
     memcpy(cap_buf + cap_len, &len, 4);   /* big-endian, as everything here */
     memcpy(cap_buf + cap_len + 4, data, len);
     cap_len += 4 + len;
-    cap_frames++;
+    if (++cap_frames == CAPTURE_FRAMES)
+        capture_finish();                   /* saved now: a live stream may end by a reboot */
 }
 
 static void capture_finish(void)
@@ -1208,10 +1743,31 @@ static int video_setup(int format, int width, int height, int fps, void *ctx, in
     chroma_w = (width + 1) / 2;
     chroma_h = (height + 1) / 2;
 
+    use_owndec = own_requested();
+    own_have = false;
+    {                                   /* test: drop-packets.txt = video packets dropped per 1000 */
+        char *drop = storage_read("drop-packets.txt", NULL);
+        LiTestVideoDropPermille = drop ? atoi(drop) : 0;
+        free(drop);
+        if (LiTestVideoDropPermille) vlog("video: test: dropping %d of 1000 video packets\n", LiTestVideoDropPermille);
+        char *cut = storage_read("cut-slices.txt", NULL);
+        test_cut_permille = cut ? atoi(cut) : 0;
+        free(cut);
+        if (test_cut_permille) vlog("video: test: cutting the last slice of %d of 1000 P pictures\n", test_cut_permille);
+        char *fb = storage_read("own-fallback-test.txt", NULL);
+        test_fallback_after = fb ? atoi(fb) : 0;
+        free(fb);
+    }
+    own_stop = own_exited = false;
     vlog("video: setup %dx%d, format 0x%x, vmx flags %d, loopfilter selection %02x\n",
          width, height, format, ff_xbox_vmx_flags, ff_xbox_loopfilter_mask);
     plat_diagnostics_checkpoint("[FREEZE] H264 decoder initialization entered\n");
     codec_ctx = open_h264(width, height, h264_workers(), options.fast_decode);
+    if (use_owndec && codec_ctx && !own_attach()) {
+        vlog("video: GPU decoder could not start\n");
+        close_h264(&codec_ctx);
+    }
+    if (use_owndec) vlog("video: own GPU decoder on (FFmpeg parses, the GPU builds and shows the pictures)\n");
     dec_frame = avcodec_alloc_frame();
     if (codec_ctx == NULL || dec_frame == NULL) {
         vlog("video: couldn't open the decoder\n");
@@ -1687,6 +2243,21 @@ static void parallel_observe(uint32_t frame_number,uint64_t decode_us,bool idr)
         parallel_totals.max_concurrent_workers=d.max_concurrent_workers;
 }
 
+#ifndef PERIODIC_IDR_MS
+#define PERIODIC_IDR_MS 2000
+#endif
+#define GJ_REF_NOT_PREV_BIT 256         /* h264.h GJ_REF_NOT_PREV */
+
+/* The stream uses something the GPU decoder cannot build (there is no FFmpeg fallback): end the stream with an
+ * error. Called on the decoder thread. */
+static int own_fallback(long bad)
+{
+    vlog("video: GPU decoder: unsupported stream (0x%lx: 1 B, 2 weighted, 4 field, 8 format, 16 ref index, "
+         "32 non-reference, 64 CAVLC, 128 test); stopping\n", bad);
+    InterlockedExchange(&stream_error, VIDEO_STREAM_RESOURCE_ERROR);
+    return DR_OK;
+}
+
 static int video_submit(PDECODE_UNIT du)
 {
     submit_timing_scope timing;
@@ -1697,12 +2268,24 @@ static int video_submit(PDECODE_UNIT du)
     struct refresh_trace_frame *trace=NULL;
 
     if(video_get_stream_error()!=VIDEO_STREAM_OK)return DR_OK;
+    {
+        /* Fast Decode skips the loop filter the host encoded with, so the error builds up from picture to
+         * picture (the host sends no IDR on its own). A fresh IDR every 2 s wipes it. */
+        static DWORD last_idr;
+        DWORD now=GetTickCount();
+        if(du->frameType==FRAME_TYPE_IDR)last_idr=now;
+        else if(codec_ctx && !use_owndec && codec_ctx->skip_loop_filter!=AVDISCARD_DEFAULT && now-last_idr>=PERIODIC_IDR_MS) {
+            last_idr=now;
+            LiRequestIdrFrame();
+        }
+    }
 
     if(InterlockedExchange(&decoder_reset_requested,0)) {
         /* Only this callback owns FFmpeg; slice workers have completed the
          * previous synchronous decode. Do not touch the renderer or audio. */
         close_h264(&codec_ctx);
         codec_ctx=open_h264(vid_w,vid_h,h264_workers(),options.fast_decode);
+        if(codec_ctx && use_owndec && !own_attach())close_h264(&codec_ctx);
         if(!codec_ctx) {
             InterlockedExchange(&stream_error,VIDEO_STREAM_RESOURCE_ERROR);
             return DR_OK;
@@ -1731,6 +2314,20 @@ static int video_submit(PDECODE_UNIT du)
     stats.received++;
     if(du->frameType==FRAME_TYPE_IDR)idr_received++;
     if(du->frameHostProcessingLatency)perf_record(PERF_HOST_PROCESSING,(uint32_t)du->frameHostProcessingLatency*100);
+    {   /* host processing (Sunshine capture to send, 0.1 ms units) and the network round trip, every 600 pictures */
+        static uint32_t host_sum, host_max, host_n, host_all;
+        if (du->frameHostProcessingLatency) {
+            host_sum += du->frameHostProcessingLatency; host_n++;
+            if (du->frameHostProcessingLatency > host_max) host_max = du->frameHostProcessingLatency;
+        }
+        if (++host_all == 600) {
+            uint32_t rtt = 0, var = 0;
+            bool valid = LiGetEstimatedRttInfo(&rtt, &var);
+            vlog("video: host processing avg %.1f max %.1f ms (%u of 600 pictures), rtt %d ms variance %d\n",
+                 host_n ? host_sum / 10.0 / host_n : -1.0, host_max / 10.0, host_n, valid ? (int)rtt : -1, valid ? (int)var : -1);
+            host_sum = host_max = host_n = host_all = 0;
+        }
+    }
     if (options.stats_overlay) {
         uint64_t submitted = LiGetMicroseconds();
         EnterCriticalSection(&telemetry_lock);
@@ -1747,7 +2344,12 @@ static int video_submit(PDECODE_UNIT du)
     } else if (need_idr) {
         /* Skip broken P-frames after a decode error so we never draw corrupted
          * macroblocks or waste CPU while waiting for the recovery frame. */
+        static DWORD asked;
         InterlockedIncrement((volatile LONG *)&stats.dropped);
+        if (GetTickCount() - asked > 1000) {          /* still none after 1 s: ask again */
+            asked = GetTickCount();
+            return DR_NEED_IDR;
+        }
         return DR_OK; /* requestDecoderRefresh() already requested an IDR */
     }
 
@@ -1781,6 +2383,16 @@ static int video_submit(PDECODE_UNIT du)
         need_idr=true;if(options.refresh_smoothing)cached_video_invalidate_history();
         return DR_NEED_IDR;
     }
+    if (test_cut_permille && du->frameType != FRAME_TYPE_IDR) {   /* test: lose the last slice (a missing slice) */
+        static uint32_t seed = 777;
+        seed = seed * 1103515245 + 12345;
+        if ((int)((seed >> 16) % 1000) < test_cut_permille)
+            for (int i = off - 4; i > 0; i--)
+                if (pkt_buf[i] == 0 && pkt_buf[i + 1] == 0 && pkt_buf[i + 2] == 1) {
+                    off = i;
+                    break;
+                }
+    }
     memset(pkt_buf + off, 0, FF_INPUT_BUFFER_PADDING_SIZE);
     if (cap_buf != NULL)
         capture_frame(pkt_buf, off);
@@ -1802,7 +2414,7 @@ static int video_submit(PDECODE_UNIT du)
     bool skipped=decode_deadline_before(&deadline, options.fast_decode!=0, options.target_fps,
                                      du->enqueueTimeUs, LiGetMicroseconds(), stats.avg_decode_us);
     /* Restore the original decoder-thread-only overload policy between calls. */
-    codec_ctx->skip_loop_filter=(enum AVDiscard)h264_reference_filter(XDK_H264_REFERENCE_MODE,
+    codec_ctx->skip_loop_filter=use_owndec ? AVDISCARD_ALL : gpu_deblock_on ? AVDISCARD_DEFAULT : (enum AVDiscard)h264_reference_filter(XDK_H264_REFERENCE_MODE,
         options.fast_decode!=0,skipped,AVDISCARD_DEFAULT,AVDISCARD_NONREF,AVDISCARD_ALL);
     if(options.stats_overlay || perf_enabled()) {
         uint64_t now=LiGetMicroseconds(),age=now>=du->enqueueTimeUs?now-du->enqueueTimeUs:0;
@@ -1810,7 +2422,36 @@ static int video_submit(PDECODE_UNIT du)
             du->frameType==FRAME_TYPE_IDR,now,age>UINT32_MAX?UINT32_MAX:(uint32_t)age);
     }
     t0 = now_us();
+    uint64_t own_start_us = LiGetMicroseconds();
+    if (use_owndec) { gpu_deblock_sync(); gpu_idct_begin(); gpu_deblock_begin_picture(); ff_h264_gpujob_count = 0; ff_h264_gpujob_bad = 0; }
     ret = avcodec_decode_video2(codec_ctx, dec_frame, &got, &pkt);
+    uint64_t own_parse_us = LiGetMicroseconds();
+    if (use_owndec && ret >= 0 && got) {
+        /* The GPU builds the picture only from what was parsed: a missing slice or a concealed error would show
+         * stale macroblocks until the next IDR. Such a picture is dropped (not built, not shown). */
+        long mbs = (long)((vid_w + 15) / 16) * ((vid_h + 15) / 16);
+        long bad = ff_h264_gpujob_bad;
+        if (test_fallback_after && stats.decoded >= (unsigned)test_fallback_after)
+            bad |= 128;
+        if (bad & 255)
+            return own_fallback(bad);
+        if (ff_h264_gpujob_count != mbs) {
+            if (stats.decode_errors < 20) vlog("video: own GPU decoder: %ld of %ld macroblocks parsed\n", ff_h264_gpujob_count, mbs);
+            ret = -1;
+        } else if (av_frame_get_decode_error_flags(dec_frame) || (bad & GJ_REF_NOT_PREV_BIT))
+            ret = -1;
+    }
+    if (use_owndec) gpu_deblock_sync();                          /* the slices' GPU work is sent */
+    if (use_owndec && ret >= 0 && !gpu_idct_run()) ret = -1;     /* coefficient list overflow */
+    gpu_deblock_after_decode(ret);
+    uint64_t own_gpu_us = LiGetMicroseconds();
+    if (use_owndec && ret >= 0 && gpu_last_unsupported) {
+        if (stats.decode_errors++ < 20) vlog("video: own GPU decoder: %d unsupported macroblocks\n", gpu_last_unsupported);
+        gpu_deblock_drop_last();
+        need_idr = true;
+        return DR_NEED_IDR;
+    }
+    if (gpu_deblock_count >= 600) gpu_deblock_log("live");
     dt = now_us() - t0;
     if(trace){trace->decode_us=(uint32_t)dt;trace->got=got;trace->ret=ret;
         trace->flags=got?av_frame_get_decode_error_flags(dec_frame):0;trace->output=got?(uint32_t)dec_frame->reordered_opaque>>1:0;}
@@ -1879,7 +2520,13 @@ static int video_submit(PDECODE_UNIT du)
         if(!launch_decode_notified){launch_decoded();launch_decode_notified=true;}
         if(stats.decoded==1)plat_diagnostics_checkpoint("[FREEZE] first frame upload entered\n");
         capture_decoded_yuv_once(dec_frame,du->frameNumber);
-        publish_frame(dec_frame);
+        if (use_owndec) {
+            own_new.first = du->receiveTimeUs; own_new.last = du->enqueueTimeUs;
+            own_new.parse = own_parse_us; own_new.gpu = own_gpu_us; own_new.start = own_start_us;
+            InterlockedIncrement(&own_seq);
+            own_have = true; SetEvent(frame_event);
+        }
+        else publish_frame(dec_frame);
         if(stats.decoded==1)plat_diagnostics_checkpoint("[FREEZE] first frame upload returned\n");
     } else decode_no_picture++;
     if(post_decode_start)perf_record(PERF_POST_DECODE,perf_clock()-post_decode_start);
@@ -1905,7 +2552,8 @@ void video_init_callbacks(DECODER_RENDERER_CALLBACKS *cb)
     video_h264_diagnostic_parse(diagnostic_text,&h264_diagnostic);
     free(diagnostic_text);
     cb->capabilities = CAPABILITY_SLICES_PER_FRAME(session_slices) |
-                       (h264_diagnostic.rfi && !XDK_H264_NO_RFI ? CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC:0);
+                       (h264_diagnostic.rfi && !XDK_H264_NO_RFI && !own_requested() ?
+                        CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC:0);
     vlog("[H264 DIAG] reference_mode=%d fast_flag=%d workers=%d rfi=%d capture_yuv=%d requested_slices=%d\n",
          XDK_H264_REFERENCE_MODE,h264_reference_fast_flag(XDK_H264_REFERENCE_MODE,h264_diagnostic.fast_flag,options.fast_decode),
          h264_workers(),h264_diagnostic.rfi && !XDK_H264_NO_RFI,
@@ -1922,6 +2570,8 @@ static const struct {
     unsigned loopfilter_mask;
     int threads;
     bool thread_matrix;
+    bool gpu_deblock;
+    int gpujob;                     /* ff_h264_gpujob_mode for the run (M0 rows) */
 } bench_configs[] = {
     { "C full", 0, false, 0, XVMX_LF_ALL, 4, false },
     { "QPEL full", XVMX_QPEL, false, 0, XVMX_LF_ALL, 4, false },
@@ -1936,6 +2586,35 @@ static const struct {
     { "Threads 3 FULL", XVMX_ALL & ~XVMX_LOOPFILTER, false, 0, 0, 3, true },
     { "Threads 4 FULL", XVMX_ALL & ~XVMX_LOOPFILTER, false, 0, 0, 4, true },
     { "Threads 5 FULL", XVMX_ALL & ~XVMX_LOOPFILTER, false, 0, 0, 5, true },
+    { "GPU deblock T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true },
+    { "GPU deblock T5", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 5, false, true },
+    { "GPU edges T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 8 },
+    { "GPU edges prof T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 8 | 16 },
+    { "GPU idct T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 8 | 32 },
+    { "GPU mc T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 8 | 32 | 64 },
+    { "GPU chain prof T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 8 | 16 | 32 | 64 | 128 },
+    { "GPU full T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 16 | 32 | 64 | 128 },
+    { "GPU live T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 32 | 64 | 128 | 256 },
+    { "GPU chain25 T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 32 | 64 | 128 | 256 | 512 },
+    { "GPU live C8 T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 32 | 64 | 128 | 256 | 1024 },
+    { "GPU live C8 T5", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 5, false, true, 2 | 8 | 32 | 64 | 128 | 256 | 1024 },
+    { "GPU chain40 C8 T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 },
+    { "GPU total C8 T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 32 | 64 | 128 | 256 | 1024 | 4096 },
+    { "M0 hash full T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 1 },
+    { "M0 hash parse T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 3 },
+    { "M0 hash poison T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 7 },
+    { "M0 parse only T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 },
+    { "M0 parse jobs T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 },
+    { "M0 parse coefs T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 32 },
+    { "M0 parse coefs T5", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 5, false, true, 2 | 8 | 32 },
+    { "M0 parse coefs T1", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 1, false, true, 2 | 8 | 32 },
+    { "M0 parse coefs T2", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 2, false, true, 2 | 8 | 32 },
+    { "M0 parse coefs C8 T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, true, 2 | 8 | 32 | 1024 },
+    { "M0 parse coefs C8 T5", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 5, false, true, 2 | 8 | 32 | 1024 },
+    { "M0 parse coefs C8 T3", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 3, false, true, 2 | 8 | 32 | 1024 },
+    { "M0 parse only T5", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 5, false, true, 2 },
+    { "M0 parse no deblock T4", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 4, false, false, 2 },
+    { "M0 parse no deblock T5", XVMX_ALL & ~XVMX_LOOPFILTER, true, 0, 0, 5, false, false, 2 },
     { "C fast (reference)", 0, true, 1, XVMX_LF_ALL, 4, false },
     { "All VMX fast", XVMX_ALL, true, 1, XVMX_LF_ALL, 4, false },
     { "Threads 3 FAST", XVMX_ALL & ~XVMX_LOOPFILTER, true, 1, 0, 3, true },
@@ -1998,8 +2677,142 @@ static int compare_times(const void *a, const void *b)
     return x < y ? -1 : x > y ? 1 : 0;
 }
 
+/* M0 of docs/GPU_DECODER_PLAN.md: the "M0 hash full" run records what the parse produced per picture (and the
+ * macroblock statistics); the later hash runs (parse only, parse only on poisoned pictures) must match it. */
+static uint32_t m0_parse_ref[600], m0_edge_ref[600];
+static BYTE *m0_tables;                      /* reference run's edge tables of picture 2 */
+static uint32_t *m0_edge_mb;                 /* [picture][macroblock] edge hashes of the reference run */
+static struct m0_stat { uint32_t pictures, kinds[6], sub8x8, t8, max_level, level_sum, mbs; } m0_stats[2];
+static char m0_report[8192];
+static double m0_gpu_ms, m0_gpu_max;          /* GPU edge pass time (with the fence wait) */
+static unsigned m0_gpu_n;
+static size_t m0_used;
+
+static void m0_printf(const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (m0_used >= sizeof(m0_report)) return;
+    va_start(ap, fmt);
+    n = vsnprintf(m0_report + m0_used, sizeof(m0_report) - m0_used, fmt, ap);
+    va_end(ap);
+    if (n > 0) m0_used = FFMIN(m0_used + (size_t)n, sizeof(m0_report) - 1);
+}
+
+static void m0_picture(int run, uint32_t i, uint32_t bad[4], int width)
+{
+    uint32_t st[12], edges = gpu_deblock_on ? gpu_deblock_hash() : 0;
+    ff_h264_gpujob_picture(st);
+    if ((bench_configs[run].gpujob & 3) == 3 && gpu_deblock_on) {   /* C model of the edges vs FFmpeg's */
+        static BYTE ff_t[1 << 20], md_t[1 << 20];
+        static uint32_t ff_h[8160], md_h[8160];
+        int n = gpu_deblock_mb_hashes(ff_h, 8160), wrong = 0;
+        size_t bytes = gpu_deblock_copy_tables(ff_t, sizeof(ff_t)), q = bytes / 4;
+        gpu_deblock_discard();
+        ff_h264_gpujob_model_edges();
+        gpu_deblock_mb_hashes(md_h, 8160);
+        gpu_deblock_copy_tables(md_t, sizeof(md_t));
+        for (int mb = 0; mb < n; mb++) {
+            if (ff_h[mb] == md_h[mb]) continue;
+            if (!bad[2] && wrong < 3)
+                for (size_t part = 0; part < 16; part++) {          /* kind (luma, chroma) x direction x 4 parts */
+                    size_t o = (part / 4) * q + ((size_t)mb * 4 + part % 4) * 16;
+                    if (!memcmp(ff_t + o, md_t + o, 16)) continue;
+                    m0_printf("  picture %u mb %d,%d %s dir %u part %u: ffmpeg", i, mb % ((width + 15) / 16),
+                              mb / ((width + 15) / 16), part < 8 ? "luma" : "chroma", (unsigned)((part / 4) & 1),
+                              (unsigned)(part % 4));
+                    for (int k = 0; k < 16; k++) m0_printf(" %02x", ff_t[o + k]);
+                    m0_printf(" | model");
+                    for (int k = 0; k < 16; k++) m0_printf(" %02x", md_t[o + k]);
+                    m0_printf("\n");
+                }
+            wrong++;
+        }
+        if (wrong && !bad[2]++)     /* counted per picture; the first one is shown */
+            m0_printf("  picture %u: %d macroblocks where the model differs\n", i, wrong);
+        static char gmsg[2048];
+        double gms = 0;
+        int gw = gpu_deblock_check_edges(gmsg, sizeof(gmsg), &gms);   /* GPU edge pass vs the model's tables */
+        m0_gpu_ms += gms;
+        m0_gpu_max = FFMAX(m0_gpu_max, gms);
+        m0_gpu_n++;
+        if (gw && !bad[3]++)
+            m0_printf("  picture %u: %d macroblocks where the GPU edges differ\n%s", i, gw, gmsg);
+    }
+    if (i >= 600) return;
+    if (bench_configs[run].gpujob == 1) {
+        struct m0_stat *s = &m0_stats[st[1] ? 1 : 0];
+        m0_parse_ref[i] = st[0];
+        m0_edge_ref[i] = edges;
+        if (!m0_edge_mb) m0_edge_mb = (uint32_t *)calloc(600 * 8160, sizeof(uint32_t));
+        if (m0_edge_mb) gpu_deblock_mb_hashes(m0_edge_mb + i * 8160, 8160);
+        if (i == 2) { if (!m0_tables) m0_tables = (BYTE *)malloc(1 << 20); if (m0_tables) gpu_deblock_copy_tables(m0_tables, 1 << 20); }
+        s->pictures++;
+        for (int k = 0; k < 6; k++) s->kinds[k] += st[2 + k];
+        s->sub8x8 += st[8];
+        s->t8 += st[9];
+        s->max_level = FFMAX(s->max_level, st[10]);
+        s->level_sum += st[10];
+        s->mbs += st[11];
+    } else {
+        if (st[0] != m0_parse_ref[i] && !bad[0]++)
+            m0_printf("%s: first parse mismatch at picture %u (%s, %u macroblocks)\n", bench_configs[run].name, i,
+                      st[1] ? "I" : "P", st[11]);
+        if (edges != m0_edge_ref[i] && !bad[1]++ && m0_edge_mb) {
+            static uint32_t now[8160];
+            int n = gpu_deblock_mb_hashes(now, 8160), wrong = 0, w = (width + 15) / 16;
+            for (int mb = 0; mb < n; mb++)
+                if (now[mb] != m0_edge_mb[i * 8160 + mb] && wrong++ < 12)
+                    m0_printf("  edge mismatch picture %u macroblock %d,%d\n", i, mb % w, mb / w);
+            m0_printf("  picture %u: %d macroblocks with other edges\n", i, wrong);
+            if (i == 2 && m0_tables) {
+                static BYTE now_t[1 << 20];
+                size_t n = gpu_deblock_copy_tables(now_t, sizeof(now_t)), q = n / 4, shown = 0;
+                for (size_t o = 0; o < n && shown < 6; o += 16)
+                    if (memcmp(now_t + o, m0_tables + o, 16)) {
+                        size_t job = (o % q) / 16;
+                        m0_printf("  %s dir %u mb %u part %u: ref", o < 2 * q ? "luma" : "chroma", (unsigned)((o / q) & 1),
+                                  (unsigned)(job / 4), (unsigned)(job % 4));
+                        for (int k = 0; k < 16; k++) m0_printf(" %02x", m0_tables[o + k]);
+                        m0_printf(" | now");
+                        for (int k = 0; k < 16; k++) m0_printf(" %02x", now_t[o + k]);
+                        m0_printf("\n");
+                        shown++;
+                    }
+            }
+        }
+    }
+}
+
+/* FFmpeg's errors during the M0 rows, with the picture they happened in (the first 20 per row). */
+static volatile LONG m0_log_count;
+static volatile int m0_log_picture;
+static void m0_av_log(void *avcl, int level, const char *fmt, va_list vl)
+{
+    char line[256];
+    (void)avcl;
+    if (level > AV_LOG_ERROR || InterlockedIncrement(&m0_log_count) > 20) return;
+    vsnprintf(line, sizeof(line), fmt, vl);
+    line[sizeof(line) - 1] = 0;
+    m0_printf("  ffmpeg, picture %d: %s", m0_log_picture, line);
+}
+
+static void m0_summary(void)
+{
+    for (int t = 0; t < 2; t++) {
+        const struct m0_stat *s = &m0_stats[t];
+        if (!s->pictures) continue;
+        m0_printf("%s pictures %u: macroblocks %u = inter %u, skip %u, I4x4 %u, I8x8 %u, I16x16 %u, PCM %u; "
+                  "sub-8x8 %u, inter 8x8 transform %u; intra levels max %u avg %.1f\n",
+                  t ? "I" : "P", s->pictures, s->mbs, s->kinds[0], s->kinds[1], s->kinds[2], s->kinds[3], s->kinds[4],
+                  s->kinds[5], s->sub8x8, s->t8, s->max_level, (double)s->level_sum / s->pictures);
+    }
+}
+
 static void bench_run(struct bench *b, int run)
 {
+    long bench_bad = 0;                 /* what the GPU decoder could not build (h264.c GJ_*) */
+    int bench_bad_n = 0;
     AVCodecContext *c;
     AVFrame *frame = avcodec_alloc_frame();
     uint8_t *buf = (uint8_t *)malloc(2 * 1024 * 1024 + FF_INPUT_BUFFER_PADDING_SIZE);
@@ -2012,8 +2825,42 @@ static void bench_run(struct bench *b, int run)
     if (!reference && !b->reference_valid) b->failed[run] = true;
     ff_xbox_vmx_flags = bench_configs[run].flags;
     ff_xbox_loopfilter_mask = bench_configs[run].loopfilter_mask;
+    bool saved_gpu_request = gpu_deblock_request;
+    gpu_deblock_request = bench_configs[run].gpu_deblock;
+    gpu_edges_request = (bench_configs[run].gpujob & 8) != 0;
+    ff_h264_slice_contexts = (bench_configs[run].gpujob & 1024) ? 16 : 0;   /* all slices in one dispatch */
     c = open_h264(b->w, b->h, bench_configs[run].threads, bench_configs[run].fast_decode);
+    gpu_deblock_request = saved_gpu_request;
+    gpu_edges_request = false;
+    const int gj = bench_configs[run].gpujob;
+    m0_gpu_ms = m0_gpu_max = 0;
+    m0_gpu_n = 0;
+    uint32_t m0_bad[4] = { 0, 0, 0, 0 };
+    ff_h264_gpujob_mode = gj & 15;
+    gpu_deblock_test = ((gj >> 4) & 1) | ((gj & 64) && !(gj & 128) ? 2 : 0) | (gj & 4096 ? 4 : 0);
+    gpu_mc_first_picture = -1;
+    gpu_in_max_levels = 0;
+    uint64_t parse_us = 0;
+    memset(ff_h264_prof, 0, sizeof(ff_h264_prof));
+    static struct gpu_idct_stats ist;
+    static char imsg[1024];
+    memset(&ist, 0, sizeof(ist));
+    imsg[0] = 0;
+    if ((gj & 32) && !gpu_idct_open(b->w, b->h)) b->failed[run] = true;
+    if (gj & 64) {
+        unsigned rb;
+        const void *rm = gpu_idct_residual(&rb);
+        if (!rm || !gpu_deblock_on) b->failed[run] = true;
+        gpu_deblock_set_residual(rm, rb);
+        gpu_deblock_set_full((gj & 2) != 0);       /* parse only: the GPU builds the whole picture */
+        gpu_deblock_set_early((gj & 2) && (gj & 256));   /* as live: each slice's IDCT and MC when it is parsed */
+    }
+    ff_h264_gpujob_reset();
+    m0_log_count = 0;
+    if (gj) av_log_set_callback(m0_av_log);
+    if ((gj & 1) && !gpu_deblock_on) b->failed[run] = true;    /* the hash runs need the edge recording */
     if (c == NULL || frame == NULL || buf == NULL || times == NULL) {
+        ff_h264_gpujob_mode = 0;
         b->failed[run] = true;
         if (reference) { b->reference_count = 0; b->reference_valid = false; }
         free(times);
@@ -2024,11 +2871,32 @@ static void bench_run(struct bench *b, int run)
         return;
     }
 
+    /* gj & 512: a picture "arrives" every 40 ms (25/s: game pictures need ~34 ms here); the
+     * chain from arrival to on screen. On screen = a fence after the Present passes: the GPU flips at once (present
+     * interval immediate, as live with v-sync off; the picture shows from the tear line). No hash in this row (it
+     * would delay the next picture). */
+    static const char *bench_chain_names[6] = { "arrival->start", "start->parse", "parse->gpu", "gpu->present",
+                                                "present->visible", "ARRIVAL->VISIBLE" };
+    HANDLE bwatch = NULL;
+    if (gj & 512) {
+        chain_in = chain_out = chain_n = 0;
+        chain_sem = CreateSemaphore(NULL, 0, 64, NULL);
+        bwatch = CreateThread(NULL, 0, chain_watch, NULL, 0, NULL);
+        D3DDevice *d = gfx_begin();         /* as live with v-sync off (the default): flip at once, no vblank wait */
+        d->SetRenderState(D3DRS_PRESENTINTERVAL, D3DPRESENT_INTERVAL_IMMEDIATE);
+        gfx_end();
+    }
+    uint64_t barrive0 = LiGetMicroseconds() + 20000, bstart = 0, bparse = 0, bgpu = 0, bpace = (gj & 2048) ? 25000 : 40000;
     for (i = 0; i < b->frames; i++) {
         AVPacket pkt;
         uint32_t len;
         uint64_t t0, dt;
         int got = 0, ret;
+        if (gj & 512) {
+            while (LiGetMicroseconds() < barrive0 + (uint64_t)i * bpace)
+                Sleep(1);
+            bstart = LiGetMicroseconds();
+        }
 
         b->frame = i;
         if ((size_t)(p - b->data) > b->size || b->size - (size_t)(p - b->data) < 4)
@@ -2043,15 +2911,70 @@ static void bench_run(struct bench *b, int run)
         av_init_packet(&pkt);
         pkt.data = buf;
         pkt.size = len;
+        gpu_deblock_sync();
+        if (gj & 32) gpu_idct_begin();
+        if ((gj & 2) && (gj & 64)) gpu_deblock_begin_picture();
         t0 = now_us();
+        m0_log_picture = i;
+        uint64_t tparse = now_us();
+        ff_h264_gpujob_bad = 0;
         ret = avcodec_decode_video2(c, frame, &got, &pkt);
+        parse_us += now_us() - tparse;
+        if (ff_h264_gpujob_bad) { bench_bad |= ff_h264_gpujob_bad; bench_bad_n++; }
+        bparse = LiGetMicroseconds();
+        if (gj & 1)
+            m0_picture(run, i, m0_bad, b->w);           /* hash runs only: their times are not meaningful */
+        if (gj & 64) {                              /* the MC reads the residual: IDCT first (test, not timed) */
+            uint64_t tc = now_us();
+            if (gj & 256) { gpu_deblock_sync(); if (!gpu_idct_run()) b->failed[run] = true; }   /* as live: no check */
+            else gpu_idct_check(&ist, imsg, sizeof(imsg));
+            t0 += now_us() - tc;
+        }
+        if (!(gj & 2) || (gj & 64))
+            gpu_deblock_after_decode(ret);
+        bgpu = LiGetMicroseconds();
         dt = now_us() - t0;
+        if ((gj & 32) && !(gj & 64)) gpu_idct_check(&ist, imsg, sizeof(imsg));      /* test: not part of the time */
+        if ((gj & 2) && !(gj & 64) && gpu_deblock_on)
+            gpu_deblock_discard();                  /* clearing all tables: not part of the parse time */
         times[calls++] = (uint32_t)dt;
         total += dt;
         if (dt > worst)
             worst = dt;
         if (ret < 0) { b->failed[run] = true; break; }
-        if (got) {
+        if (got && (gj & 2) && (gj & 64)) {         /* full GPU decoding: the GPU's planes */
+            AVFrame g;
+            void *tx[3];
+            memset(&g, 0, sizeof(g));
+            gpu_deblock_planes(g.data, g.linesize, tx);
+            {                                       /* the display path: draw the GPU planes on screen */
+                D3DDevice *d = gfx_begin();
+                d->Clear(0, NULL, D3DCLEAR_TARGET, 0xff000000, 1.0f, 0);
+                own_draw(d, tx, b->w, b->h);
+                gfx_plain_present(d);
+                uint64_t tp = LiGetMicroseconds();
+                DWORD fence = (gj & 512) ? d->InsertFence() : 0;
+                gfx_end();
+                if ((gj & 512) && chain_in - chain_out < 63) {
+                    uint64_t t[5] = { barrive0 + (uint64_t)i * bpace, bstart, bparse, bgpu, tp };
+                    chain_q[chain_in & 63].fence = fence;
+                    chain_q[chain_in & 63].sw = -1;
+                    memcpy(chain_q[chain_in & 63].t, t, sizeof(t));
+                    InterlockedIncrement(&chain_in);
+                    ReleaseSemaphore(chain_sem, 1, NULL);
+                }
+            }
+            if (!(gj & 512)) {
+                gpu_deblock_wait();
+                gpu_deblock_invalidate_planes();
+                uint32_t hsh = frame_hash(&g, b->w, b->h);
+                if (out >= b->reference_count || hsh != b->ref_hash[out])
+                    b->mismatches[run]++;
+            }
+            out++;
+        } else if (got && (gj & 2))
+            out++;                                  /* parse only: the pixels are not decoded */
+        else if (got) {
             uint32_t hsh = frame_hash(frame, b->w, b->h);
             if (run==0 && out<600)
                 for(int plane=0;plane<3;plane++)
@@ -2061,6 +2984,22 @@ static void bench_run(struct bench *b, int run)
             else if (out >= b->reference_count || hsh != b->ref_hash[out])
                 b->mismatches[run]++;
             out++;
+        }
+    }
+    if (gj & 512) {
+        D3DDevice *d = gfx_begin();
+        d->SetRenderState(D3DRS_PRESENTINTERVAL, D3DPRESENT_INTERVAL_ONE);
+        gfx_end();
+        chain_q[chain_in & 63].fence = 0;       /* stop the watcher after the queued pictures */
+        InterlockedIncrement(&chain_in);
+        ReleaseSemaphore(chain_sem, 1, NULL);
+        WaitForSingleObject(bwatch, 5000);
+        CloseHandle(bwatch);
+        CloseHandle(chain_sem);
+        char line[400];
+        if (chain_n) {
+            own_chain_text(line, chain_s, chain_n, bench_chain_names);
+            m0_printf("%s: %s\n", bench_configs[run].name, line);
         }
     }
     if (calls != b->frames || !out) b->failed[run] = true;
@@ -2082,7 +3021,70 @@ static void bench_run(struct bench *b, int run)
          XDK_H264_REFERENCE_MODE==2 ? (bench_configs[run].fast_decode ? "NONREF_ONLY" : "FULL") :
          bench_configs[run].fast_decode ? "FAST" : "FULL",
          b->ms[run], b->worst_ms[run], b->p50[run], b->p95[run], b->p99[run], out, b->mismatches[run], b->failed[run]);
+    if (bench_bad_n)
+        m0_printf("%s: GPU cannot build: bits 0x%lx in %d pictures (1 B, 2 weighted, 4 field, 8 format, 16 ref index, "
+                  "32 non-reference, 64 CAVLC, 256 reference not the previous picture)\n", bench_configs[run].name, bench_bad, bench_bad_n);
+    if (gj & 2) {                                   /* parse profile (h264.c), per picture */
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        double k = 1000.0 / (double)f.QuadPart / (calls ? calls : 1);
+        m0_printf("%s: parse %.2f ms = slices in parallel %.2f (all slices %.2f, slowest per dispatch %.2f, dispatches "
+                  "%.2f) + serial slices %.2f + rest %.2f\n", bench_configs[run].name, parse_us / 1000.0 / (calls ? calls : 1),
+                  ff_h264_prof[0] * k, ff_h264_prof[1] * k, ff_h264_prof[2] * k, (double)ff_h264_prof[3] / (calls ? calls : 1),
+                  ff_h264_prof[4] * k, parse_us / 1000.0 / (calls ? calls : 1) - (ff_h264_prof[0] + ff_h264_prof[4]) * k);
+        m0_printf("%s: parallel slices summed: mb decode %.2f (residual %.2f), gpu job fill %.2f ms\n",
+                  bench_configs[run].name, ff_h264_prof[5] * k, ff_h264_prof[7] * k, ff_h264_prof[6] * k);
+    }
     free(times);
+    ff_h264_gpujob_mode = 0;
+    ff_h264_slice_contexts = 0;
+    av_log_set_callback(av_log_default_callback);
+    if (gj & 1) {
+        b->mismatches[run] += m0_bad[0] + m0_bad[1] + m0_bad[2] + m0_bad[3];
+        m0_printf("%s: pictures %u, parse mismatches %u, edge mismatches %u, edge model mismatches %u, failed %d\n",
+                  bench_configs[run].name, calls, m0_bad[0], m0_bad[1], m0_bad[2], b->failed[run]);
+        if (m0_gpu_n)
+            m0_printf("  GPU edges: %u pictures, %u differ from the model, pass %.3f ms avg %.3f max (with fence wait)\n",
+                      m0_gpu_n, m0_bad[3], m0_gpu_ms / m0_gpu_n, m0_gpu_max);
+    }
+    if (gj == 1)
+        m0_summary();
+    if (gpu_deblock_count && (gj & 8)) {
+        double n = gpu_deblock_count;
+        m0_printf("%s: GPU deblock %.3f ms avg (edges %.3f, tile %.3f, steps %.3f, detile %.3f), steps %.0f\n",
+                  bench_configs[run].name, gpu_deblock_sum.gpu_ms / n, gpu_deblock_sum.stage_ms[0] / n,
+                  gpu_deblock_sum.stage_ms[1] / n, gpu_deblock_sum.stage_ms[2] / n, gpu_deblock_sum.stage_ms[3] / n,
+                  gpu_deblock_sum.steps / n);
+    }
+    if (gj & 64) {
+        double n = gpu_deblock_count ? gpu_deblock_count : 1;
+        m0_printf("%s: GPU mc+intra %u pictures, luma 4x4 jobs %.0f, intra jobs %.0f, levels %.1f avg %d max per picture, "
+                  "unsupported mbs %d, wrong tile bytes %u (first picture %d mb %d), passes %.3f ms avg (with fence wait)\n",
+                  bench_configs[run].name, gpu_deblock_count, gpu_deblock_sum.mc_jobs / n, gpu_deblock_sum.in_jobs / n,
+                  gpu_deblock_sum.in_levels / n, gpu_in_max_levels, gpu_deblock_sum.in_bad, (unsigned)gpu_deblock_sum.mc_wrong,
+                  gpu_mc_first_picture, gpu_deblock_sum.mc_first, gpu_deblock_sum.mc_ms / n);
+        b->mismatches[run] += gpu_deblock_sum.mc_wrong + gpu_deblock_sum.in_bad;
+        m0_printf("%s: FFmpeg call (parse only in the full rows) %.3f ms avg per picture\n", bench_configs[run].name,
+                  (double)parse_us / 1000.0 / n);
+        if (gj & 16)
+            m0_printf("%s: chain per picture: job lists (CPU) %.3f ms (MC %.3f), MC %.3f, intra %.3f ms (fence after each)\n",
+                      bench_configs[run].name, gpu_deblock_sum.recjobs_ms / n, gpu_deblock_sum.mcjobs_ms / n, gpu_deblock_sum.mc_ms / n, gpu_deblock_sum.in_ms / n);
+        if (gj & 512)                       /* chain rows: the CPU part after the parse */
+            m0_printf("%s: CPU per picture: record flush %.3f, job lists %.3f, passes submit (with lists) %.3f ms\n", bench_configs[run].name,
+                      gpu_deblock_sum.jobs_ms / n, gpu_deblock_sum.recjobs_ms / n, gpu_deblock_sum.gpu_ms / n);
+        gpu_deblock_set_full(false);
+        gpu_deblock_set_early(false);
+        gpu_deblock_set_residual(NULL, 0);
+    }
+    gpu_deblock_test = 0;
+    if (gj & 32) {
+        m0_printf("%s: GPU idct %u pictures, blocks 4x4 %u 8x8 %u per picture, overflow %u, GPU wrong %u, model vs FFmpeg wrong %u "
+                  "(%u clipped pixels skipped), pass %.3f ms avg %.3f max (with fence wait)\n%s", bench_configs[run].name,
+                  ist.pictures, ist.pictures ? ist.blocks4 / ist.pictures : 0, ist.pictures ? ist.blocks8 / ist.pictures : 0,
+                  ist.overflow, ist.wrong_gpu, ist.wrong_model, ist.clipped, ist.pictures ? ist.ms / ist.pictures : 0, ist.max_ms, imsg);
+        b->mismatches[run] += ist.wrong_gpu + ist.wrong_model + ist.overflow;
+        gpu_idct_close();
+    }
 
     close_h264(&c);
     avcodec_free_frame(&frame);
@@ -2108,8 +3110,25 @@ static DWORD WINAPI bench_main(LPVOID arg)
     int saved = ff_xbox_vmx_flags, run;
     unsigned saved_lf_mask = ff_xbox_loopfilter_mask;
 
+    char only[64] = "";                         /* test: bench-rows.txt = part of the row names to run (and row 0) */
+    FILE *rf = fopen("game:\\moonlight\\bench-rows.txt", "r");
+    if (rf) {
+        if (!fgets(only, sizeof(only), rf)) only[0] = 0;
+        only[strcspn(only, "\r\n")] = 0;
+        fclose(rf);
+    }
     for (run = 0; run < (int)BENCH_RUNS; run++) {
         b->run = run;
+        bool pick = !run || !only[0];           /* several parts separated by '|' */
+        for (const char *p = only; !pick && *p; p += strcspn(p, "|"), p += *p == '|') {
+            char part[64];
+            int n = (int)strcspn(p, "|");
+            memcpy(part, p, n);
+            part[n] = 0;
+            pick = n && strstr(bench_configs[run].name, part);
+        }
+        if (!pick)
+            continue;
         bench_run(b, run);
     }
     ff_xbox_vmx_flags = saved;
@@ -2172,6 +3191,14 @@ void plat_run_benchmark(void)
         free(b.data);
         return;
     }
+    {
+        MEMORYSTATUS ms;
+        GlobalMemoryStatus(&ms);
+        memset(m0_stats, 0, sizeof(m0_stats));
+        m0_used = 0;
+        m0_printf("capture %ux%u, %u pictures; free memory before the benchmark %u KB of %u KB\n",
+                  b.w, b.h, b.frames, (unsigned)(ms.dwAvailPhys / 1024), (unsigned)(ms.dwTotalPhys / 1024));
+    }
     vlog("bench: %ux%u, %u frames, threads %d\n", b.w, b.h, b.frames, DECODE_THREADS);
 
     th = CreateThread(NULL, 256 * 1024, bench_main, &b, CREATE_SUSPENDED, NULL);
@@ -2217,6 +3244,8 @@ void plat_run_benchmark(void)
     if(tail>0 && (size_t)tail<sizeof(report)-report_used) report_used+=tail;
     if (!storage_write("decoder-benchmark.txt", report, report_used))
         vlog("Benchmark report could not be saved\n");
+    if (m0_used && !storage_write("gpu-decoder-m0.txt", m0_report, m0_used))
+        vlog("M0 report could not be saved\n");
     if(!b.failed[0] && b.decoded[0]==b.frames) {
         char *hashes=(char*)malloc(32768);
         if(hashes) {

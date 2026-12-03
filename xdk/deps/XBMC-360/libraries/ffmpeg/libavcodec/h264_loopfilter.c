@@ -97,6 +97,11 @@ static const uint8_t tc0_table[52*3][4] = {
     {-1,13,17,25 }, {-1,13,17,25 }, {-1,13,17,25 }, {-1,13,17,25 },
 };
 
+/* GPU deblocking (MoonX360, gpu_deblock.cpp): when set, edges are only recorded here, the pixels are left
+ * unfiltered. kind: 0 luma vertical edge, 1 luma horizontal, 2 chroma vertical, 3 chroma horizontal, -1 forget
+ * the macroblock whose luma origin is pix. tc is NULL for the strong (bS 4) filter. */
+void (*ff_h264_deblock_hook)(int kind, const uint8_t *pix, int alpha, int beta, const int8_t *tc) = NULL;
+
 /* intra: 0 if this loopfilter call is guaranteed to be inter (bS < 4), 1 if it might be intra (bS == 4) */
 static av_always_inline void filter_mb_edgev(uint8_t *pix, int stride,
                                              const int16_t bS[4],
@@ -114,9 +119,13 @@ static av_always_inline void filter_mb_edgev(uint8_t *pix, int stride,
         tc[1] = tc0_table[index_a][bS[1]];
         tc[2] = tc0_table[index_a][bS[2]];
         tc[3] = tc0_table[index_a][bS[3]];
-        h->h264dsp.h264_h_loop_filter_luma(pix, stride, alpha, beta, tc);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(0, pix, alpha, beta, tc);
+        else
+            h->h264dsp.h264_h_loop_filter_luma(pix, stride, alpha, beta, tc);
     } else {
-        h->h264dsp.h264_h_loop_filter_luma_intra(pix, stride, alpha, beta);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(0, pix, alpha, beta, NULL);
+        else
+            h->h264dsp.h264_h_loop_filter_luma_intra(pix, stride, alpha, beta);
     }
 }
 
@@ -136,9 +145,13 @@ static av_always_inline void filter_mb_edgecv(uint8_t *pix, int stride,
         tc[1] = tc0_table[index_a][bS[1]]+1;
         tc[2] = tc0_table[index_a][bS[2]]+1;
         tc[3] = tc0_table[index_a][bS[3]]+1;
-        h->h264dsp.h264_h_loop_filter_chroma(pix, stride, alpha, beta, tc);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(2, pix, alpha, beta, tc);
+        else
+            h->h264dsp.h264_h_loop_filter_chroma(pix, stride, alpha, beta, tc);
     } else {
-        h->h264dsp.h264_h_loop_filter_chroma_intra(pix, stride, alpha, beta);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(2, pix, alpha, beta, NULL);
+        else
+            h->h264dsp.h264_h_loop_filter_chroma_intra(pix, stride, alpha, beta);
     }
 }
 
@@ -204,9 +217,13 @@ static av_always_inline void filter_mb_edgeh(uint8_t *pix, int stride,
         tc[1] = tc0_table[index_a][bS[1]];
         tc[2] = tc0_table[index_a][bS[2]];
         tc[3] = tc0_table[index_a][bS[3]];
-        h->h264dsp.h264_v_loop_filter_luma(pix, stride, alpha, beta, tc);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(1, pix, alpha, beta, tc);
+        else
+            h->h264dsp.h264_v_loop_filter_luma(pix, stride, alpha, beta, tc);
     } else {
-        h->h264dsp.h264_v_loop_filter_luma_intra(pix, stride, alpha, beta);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(1, pix, alpha, beta, NULL);
+        else
+            h->h264dsp.h264_v_loop_filter_luma_intra(pix, stride, alpha, beta);
     }
 }
 
@@ -226,10 +243,99 @@ static av_always_inline void filter_mb_edgech(uint8_t *pix, int stride,
         tc[1] = tc0_table[index_a][bS[1]]+1;
         tc[2] = tc0_table[index_a][bS[2]]+1;
         tc[3] = tc0_table[index_a][bS[3]]+1;
-        h->h264dsp.h264_v_loop_filter_chroma(pix, stride, alpha, beta, tc);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(3, pix, alpha, beta, tc);
+        else
+            h->h264dsp.h264_v_loop_filter_chroma(pix, stride, alpha, beta, tc);
     } else {
-        h->h264dsp.h264_v_loop_filter_chroma_intra(pix, stride, alpha, beta);
+        if (ff_h264_deblock_hook) ff_h264_deblock_hook(3, pix, alpha, beta, NULL);
+        else
+            h->h264dsp.h264_v_loop_filter_chroma_intra(pix, stride, alpha, beta);
     }
+}
+
+extern uint8_t *ff_h264_deblock_plane[3];
+extern int ff_h264_deblock_linesize[2];
+
+/* Indexes below 52 hold the values of 52, above 103 those of 103. */
+void ff_h264_gpujob_tables(float out[104][4])
+{
+    int i;
+    for (i = 0; i < 52; i++) {
+        out[i][0] = alpha_table[52 + i];
+        out[i][1] = (int8_t)tc0_table[52 + i][1];
+        out[i][2] = (int8_t)tc0_table[52 + i][2];
+        out[i][3] = (int8_t)tc0_table[52 + i][3];
+        out[52 + i][0] = beta_table[52 + i];
+        out[52 + i][1] = out[52 + i][2] = out[52 + i][3] = 0;
+    }
+}
+
+static int gpujob_mv_differs(const GpuJobMb *p, int pc, const GpuJobMb *q, int qc)
+{
+    return (p->mv[pc][0] - q->mv[qc][0] + 3 >= 7U) | (FFABS(p->mv[pc][1] - q->mv[qc][1]) >= 4);
+}
+
+/* Progressive 4:2:0, one reference list, CABAC (no CAVLC 8x8 rules): FFmpeg's filter_mb_dir() rules. */
+void ff_h264_gpujob_edges(const GpuJobMb *mbs, int mbw, int mbh)
+{
+    const int ls0 = ff_h264_deblock_linesize[0], ls1 = ff_h264_deblock_linesize[1];
+    int mb_x, mb_y, dir, edge, i;
+
+    if (!ff_h264_deblock_hook)
+        return;
+    for (mb_y = 0; mb_y < mbh; mb_y++)
+        for (mb_x = 0; mb_x < mbw; mb_x++) {
+            const GpuJobMb *m = &mbs[mb_y * mbw + mb_x];
+            uint8_t *py  = ff_h264_deblock_plane[0] + mb_y * 16 * ls0 + mb_x * 16;
+            uint8_t *pcb = ff_h264_deblock_plane[1] + mb_y * 8 * ls1 + mb_x * 8;
+            uint8_t *pcr = ff_h264_deblock_plane[2] + mb_y * 8 * ls1 + mb_x * 8;
+            const int a = m->alpha_off, b = m->beta_off;
+
+            if (!m->filter)
+                continue;
+            for (dir = 0; dir < 2; dir++) {
+                const GpuJobMb *n = dir ? (mb_y ? m - mbw : NULL) : (mb_x ? m - 1 : NULL);
+                if (n && m->filter == 2 && n->slice != m->slice)
+                    n = NULL;
+                for (edge = 0; edge < 4; edge++) {
+                    DECLARE_ALIGNED(8, int16_t, bS)[4];
+                    const GpuJobMb *q = edge ? m : n;
+                    int qp, qpc0, qpc1, sum = 0;
+
+                    if (!q || (edge & 1 && m->t8))
+                        continue;
+                    for (i = 0; i < 4; i++) {
+                        int x = dir ? i : edge, y = dir ? edge : i, c = y * 4 + x;
+                        int qc = edge ? (dir ? c - 4 : c - 1) : (dir ? 12 + x : y * 4 + 3);
+                        if (m->intra || q->intra)
+                            bS[i] = edge ? 3 : 4;
+                        else if (((m->nnz >> c) | (q->nnz >> qc)) & 1)
+                            bS[i] = 2;
+                        else
+                            bS[i] = gpujob_mv_differs(m, c, q, qc);
+                        sum += bS[i];
+                    }
+                    if (!sum)
+                        continue;
+                    qp   = edge ? m->qp     : (m->qp     + q->qp     + 1) >> 1;
+                    qpc0 = edge ? m->qpc[0] : (m->qpc[0] + q->qpc[0] + 1) >> 1;
+                    qpc1 = edge ? m->qpc[1] : (m->qpc[1] + q->qpc[1] + 1) >> 1;
+                    if (!dir) {
+                        filter_mb_edgev(py + 4 * edge, ls0, bS, qp, a, b, NULL, !edge);
+                        if (!(edge & 1)) {
+                            filter_mb_edgecv(pcb + 2 * edge, ls1, bS, qpc0, a, b, NULL, !edge);
+                            filter_mb_edgecv(pcr + 2 * edge, ls1, bS, qpc1, a, b, NULL, !edge);
+                        }
+                    } else {
+                        filter_mb_edgeh(py + 4 * edge * ls0, ls0, bS, qp, a, b, NULL, !edge);
+                        if (!(edge & 1)) {
+                            filter_mb_edgech(pcb + 2 * edge * ls1, ls1, bS, qpc0, a, b, NULL, !edge);
+                            filter_mb_edgech(pcr + 2 * edge * ls1, ls1, bS, qpc1, a, b, NULL, !edge);
+                        }
+                    }
+                }
+            }
+        }
 }
 
 static av_always_inline void h264_filter_mb_fast_internal(H264Context *h,

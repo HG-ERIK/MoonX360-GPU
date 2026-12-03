@@ -1,57 +1,103 @@
-# MoonX360 v0.2.4
+# MoonX360 GPU
 
-MoonX360 streams PC games to an Xbox 360 through a controller-first interface with host discovery, PIN pairing, a game library, saved stream profiles, and on-console diagnostics.
+Moonlight client for the Xbox 360, with H.264 decoded on the console's GPU. Based on [MoonX360](https://github.com/fransley2/MoonX360) by fransley2.
 
-## Requirements
+The old CPU decoder tops out around 50 fps on a busy scene. This one holds 60 and shows the picture sooner.
 
-- An RGH/JTAG Xbox 360 with DashLaunch configured to run homebrew XEX files.
-- A PC on the same reachable network running Sunshine or a compatible GameStream host.
-- H.264 encoding enabled on the PC. Ethernet is a good starting point.
+720p60, 20 Mbit/s, Sunshine host, busy scene:
 
-## Install and start
+| | CPU client (fastest mode, no deblocking) | MoonX360 GPU |
+|---|---|---|
+| Frames per second | ~50 | 60 |
+| First packet to screen | ~26 ms | 17 ms |
+| PC to capture card, median | 301 ms | 150 ms |
+| Deblocking filter | skipped | on, bit-exact |
 
-1. Download and extract `MoonX360-v0.2.4.zip` from the GitHub release. Copy the contents of its `MoonX360/` folder, including the Wallpaper and shortcut template.
-2. Copy `default.xex` to a writable folder on the Xbox 360 HDD or supported USB storage, such as `Hdd1:/Apps/MoonX360/default.xex`.
-3. In Aurora, add or refresh that folder in the game list, then launch MoonX360.
-4. Select a discovered PC on Home, or add its address from the Hosts screen.
-5. Choose **Pair with host**. Enter the PIN shown by MoonX360 in the host's pairing page.
-6. Open **Library**, select a game, and press **A** to start streaming.
+On an easy scene the gap shrinks to 7 ms on the console and about 30 ms end to end. Details are at the bottom.
 
-Keep the `moonlight` data folder beside `default.xex` when updating; it stores settings, saved hosts, and pairing identity.
+Beta. Tested on one RGH console with Sunshine on Windows. Apollo and Vibepollo are untested.
 
-## What MoonX360 does
+## Install
 
-The game runs on your PC. The host streams its video and audio to MoonX360, and MoonX360 sends your controller input back to the PC. It turns the Xbox 360 into a streaming client; it does not enhance graphics or frame rate for games installed on the Xbox 360.
+1. You need an RGH or JTAG Xbox 360 with DashLaunch, and a PC running Sunshine with H.264 on.
+2. Download `MoonX360-GPU-v0.1-beta.zip` from the release page and extract it.
+3. Copy the `MoonX360` folder to the console, for example `Hdd1:\Apps\MoonX360\`. Add it to Aurora's game list and start `default.xex`.
+4. Pick your PC on Home (or add it by IP), enter the PIN on the Sunshine pairing page, then press A on an app.
+5. To update, replace `default.xex` and keep the `moonlight` folder next to it. It holds your settings, hosts and pairing.
 
-MoonX360 works with games and apps exposed by a compatible GameStream host, not just Steam. Add a game or Steam Big Picture to the host's app list, or launch the host's Desktop entry. MoonX360 does not include a Steam catalog.
+Back + Start opens the Quick Menu during a stream. Hold LB + RB + L3 + R3 for two seconds to leave it.
 
-The PC does the game's rendering, but the Xbox 360 decodes H.264 video on its CPU. Performance depends on the PC and encoder, game, network, and the console's decoding limits.
+## Settings
 
-Version 0.2.4 is a dashboard `default.xex` launched through Aurora/DashLaunch; it does not include a XeLL/ELF build. During a stream, press **Back + L3** to open the Quick Menu. Hold the default **LB + RB + L3 + R3** shortcut for about two seconds to disconnect and return to MoonX360, where you can choose another app.
+Stream Settings, on each PC's page. They apply from the next connection.
 
-MoonX360 includes GameStream compatibility handling for Sunshine, Apollo, and Vibepollo, including optional host capability and permission responses. This release was not validated against live instances of each host.
+- Resolution, FPS, Bitrate: default 1280x720, 60 FPS, 20 Mbit/s.
+- V-Sync: on by default. It costs about 11 ms and tears less. Off is the fastest and tears.
+- Tear limit (V-Sync off only): 30, 60 or 90 percent of the screen, or Off.
 
-## Recommended settings
+Client Settings (LB / RB switches between Home and Client Settings) covers the console's own options: controller, interface, language, audio, advanced options and diagnostics.
 
-**Smooth** is the default profile: 1280×720, 60 FPS requested, and 12 Mbps. The Xbox 360 decodes H.264 on its CPU, so actual frame rate depends on the game, PC encoder, network, and console. Lower resolution or frame rate if playback stutters.
+## Known issues
 
-**1080p (Experimental)** requests 1920×1080 at 24 FPS and 8 Mbps. It may perform poorly on the Xbox 360 and is not a guaranteed 24 FPS mode.
+- In long still scenes the picture can slowly turn pink. A refresh every 5 seconds limits it (on by default, Advanced > Video Refresh).
+- 1080p is untested.
+- With V-Sync off the picture tears.
 
-## Known limitations
+---
 
-- H.264 decoding is CPU-bound on Xbox 360; HEVC, AV1, and HDR are not supported.
-- 1080p is experimental. Sustained frame rate, latency, and stability vary by console and stream.
-- This release has not been validated against a live Sunshine, Apollo, or Vibepollo host. Host compatibility paths are covered by source/fixture work; that does not establish live-host or console streaming compatibility.
-- No physical-console performance claim is made for this build (`hardware_tested` is false in its build record).
+## Technical details
 
-## Build and licensing
+### How the decoder works
 
-The repository contains the dashboard build scripts and patches. Building requires a separately obtained Xbox 360 SDK; Microsoft SDK files are not included. See [xdk/README.md](xdk/README.md). MoonX360 is GPLv3; see [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md).
+The CPU only parses the H.264 stream, using FFmpeg's parser on four threads. Vertex shaders on the GPU do the rest: inverse transform, motion compensation, intra prediction and the deblocking filter. The output matches FFmpeg's software decoder bit for bit.
 
-## v0.2.4 changes
+There is no FFmpeg fallback. A stream the GPU decoder cannot build ends with an error.
 
-See [release notes](docs/RELEASE_NOTES_v0.2.4.md) for the dashboard, Quick Menu, app switching, Aurora integration, recovery changes and included Wallpaper. Fast Decode uses On/Off; profile format 5 requires a backup before rolling back to an older binary. The exact release XEX still requires physical Xbox validation.
+Supported: H.264 High profile, 8-bit 4:2:0, progressive, CABAC and CAVLC, I/P/B pictures, multiple slices, multiple references, weighted prediction.
+Not supported: interlaced video, sub-8x8 motion partitions, HEVC, AV1, HDR.
 
-To use the included image, open **Settings > Interface**, open **Customize Home** (or press **X**), then select **Choose wallpaper** and browse to `Wallpapers/home-wallpaper.png`. Selecting the image saves a copy without replacing your pairing/configuration data.
+The interface is also simpler than the original: Home lists the PCs, a PC opens its page with the apps as tiles and a Stream Settings button, and Y opens the host actions.
 
-MoonX360 builds on [Xenonlight](https://github.com/roderick-neuhoff/Xenonlight) and Moonlight technology; original attribution and third-party licenses are retained.
+### How the latency was measured
+
+Settings: 720p60, 20 Mbit/s, Sunshine on a PC. A millisecond clock page on the PC is the timestamp, and an HDMI capture card on the Xbox records it. The compared CPU client is the original MoonX360 in its fastest mode: FFmpeg with the deblocking filter skipped, so its picture is worse.
+
+Two scenes: "still" is the clock page alone, with little to decode. "Moving" adds a panning textured scene whose parse time (8.5 ms) is close to a real game (about 9.5 ms measured on BeamNG).
+
+V-Sync off flips at once and tears. V-Sync on waits for the next vertical blank when a picture is ready late in the scan-out. In the runs, 0 to 20 percent of the pictures still tore, near the top of the screen.
+
+### Time per picture on the console, in ms
+
+GPU columns are measured on the console (median, averaged over six blocks of 512 pictures). CPU columns are computed from the client's stats line plus the same network and scan-out numbers, because the old client has no latency log.
+
+| Step | Still, CPU | Still, GPU | Moving, CPU | Moving, GPU |
+|---|---|---|---|---|
+| Host: encode and send | 1.1 | 1.1 | 1.3 | 1.3 |
+| First to last packet | 0.6 | 0.6 | 2.3 | 2.3 |
+| Last packet to parsed (CPU: fully decoded) | 12.2 | 4.6 | 18.1 | 8.5 |
+| GPU reconstruction and present call | 0 | 0.8 | 0 | 0.8 |
+| Present to visible on screen | 5.0 | 5.0 | 5.3 | 5.3 |
+| First packet to screen, V-Sync off | 18 | 11 | 26 | 17 |
+| V-Sync on, extra wait | +16 | +11 to +13 | +16 | +12 |
+| First packet to screen, V-Sync on | 34 | 22 to 24 | 42 | 29 |
+
+The host row is not part of the "first packet to screen" sums.
+
+### End to end, in ms
+
+From the PC's clock to the capture card, median. Still scene: two runs each. Moving scene: one run. The capture card and the PC add about 140 ms to every number. Two runs of the same setting differ by up to 30 ms, so read the still rows as roughly 30 ms accurate.
+
+| | Still, CPU | Still, GPU | Moving, CPU | Moving, GPU |
+|---|---|---|---|---|
+| V-Sync off | 167, 184 | 163, 131 | 301 | 150 |
+| V-Sync on | 199, 199 | 151, 167 | 303 | 170 |
+
+On the still scene the GPU build is about 28 ms faster with V-Sync off and about 40 ms faster with V-Sync on. On the moving scene the CPU client cannot keep up: it receives and shows about 50 pictures per second, and the delay grows.
+
+### Build
+
+You need the Xbox 360 SDK (not included) and Python 3. `python xdk/build.py app xex` writes `xdk/build/default.xex`. See [xdk/README.md](xdk/README.md).
+
+### License
+
+GPL-3.0, see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). MoonX360 builds on Xenonlight and Moonlight.

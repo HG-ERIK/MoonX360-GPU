@@ -29,14 +29,12 @@ static volatile LONG mouse_mode;
 bool input_mouse_active(void) {return InterlockedCompareExchange(&mouse_mode,0,0)!=0;}
 
 static struct input_settings stream_settings;
-#ifndef LOW_LATENCY_INPUT
-#define LOW_LATENCY_INPUT 0
-#endif
-static DWORD stream_interval_ms=4;
+static DWORD stream_interval_ms=1;
 void input_configure_low_latency(bool enabled)
 {
-    /* The build flag alone is inert for Smooth and normal user sessions. */
-    stream_interval_ms=LOW_LATENCY_INPUT && enabled ? 2 : 4;
+    /* Every session polls with Sleep(1) (about 2 ms on the console). */
+    (void)enabled;
+    stream_interval_ms=1;
 }
 static int pointer_speed=100,pointer_acceleration,pointer_scroll_ms=100;
 static bool initial_stats;
@@ -313,8 +311,7 @@ static DWORD WINAPI input_stream_main(LPVOID arg)
 void input_stream_start(void)
 {
     if (stream_thread) return;
-    plat_log(stream_interval_ms==2 ? "[INPUT] polling target 2 ms; disconnected reprobe 100 ms\n" :
-             "[INPUT] polling target 4 ms; disconnected reprobe 100 ms\n");
+    plat_log("[INPUT] polling target 1 ms; disconnected reprobe 100 ms\n");
     InterlockedExchange(&mouse_available,1);
     InterlockedExchange(&quick_available,1);
     InterlockedExchange(&quick_snapshot,0);
@@ -327,6 +324,8 @@ void input_stream_start(void)
     stream_thread = CreateThread(NULL, 64 * 1024, input_stream_main, NULL, CREATE_SUSPENDED, NULL);
     if (stream_thread) {
         XSetThreadProcessor(stream_thread, xdk_aux_processor());
+        /* A poll takes under 0.05 ms; it must not wait behind the decoder threads on the same hardware thread. */
+        SetThreadPriority(stream_thread, THREAD_PRIORITY_TIME_CRITICAL);
         ResumeThread(stream_thread);
     } else {
         InterlockedExchange(&rumble_enabled,0);

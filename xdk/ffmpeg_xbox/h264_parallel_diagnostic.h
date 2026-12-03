@@ -25,6 +25,8 @@ typedef struct FFH264ParallelDiagnostic {
     uint32_t slice_calls;
     uint32_t loopfilter_calls;
     uint32_t entropy_samples;
+    /* Parse profile (timebase ticks, CABAC slices): macroblock decode, of it the residual, GPU job fill. */
+    uint64_t mb_ticks, res_ticks, job_ticks;
 } FFH264ParallelDiagnostic;
 
 #ifdef __cplusplus

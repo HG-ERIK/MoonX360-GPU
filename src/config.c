@@ -16,11 +16,14 @@ void config_defaults(struct config *c)
     c->width = 1280;
     c->height = 720;
     c->fps = CONFIG_FPS_DEFAULT;
-    c->bitrate_kbps = 12000;
+    c->bitrate_kbps = 20000;
     c->packet_size = 1024;
     c->fast_decode = true;
     c->renderer = 0;
     c->vsync = true;
+    c->tear_limit = 30;
+    c->image_quality = 1;
+    c->refresh_interval_ms = 5000; /* pink-drift workaround: periodic IDR every 5 s */
     c->sops = true;
     c->history_enabled = true;
     c->local_audio = false;
@@ -123,7 +126,7 @@ void config_load(struct config *c)
         else if (!strcmp(line,"ui_motion"))c->ui_motion=!strcmp(eq+1,"1");
         else if (!strcmp(line,"menu_sounds"))c->menu_sounds=!strcmp(eq+1,"1");
         else if (!strcmp(line,"menu_volume")) {int v=atoi(eq+1);c->menu_volume=v>=0 && v<=100?v:18;}
-        else if (!strcmp(line,"ui_background")) {int v=atoi(eq+1);c->ui_background=v>=0 && v<5?v:0;}
+        else if (!strcmp(line,"ui_background")) {int v=atoi(eq+1);c->ui_background=v>=0 && v<4?v:0;}
         else if (!strcmp(line,"ui_accent")) {int v=atoi(eq+1);c->ui_accent=v>=0 && v<4?v:0;}
         else if (!strcmp(line, "language")) {
             int language=atoi(eq+1);
@@ -164,6 +167,7 @@ void config_load(struct config *c)
         }
         else if (!strcmp(line, "vsync"))
             c->vsync = atoi(eq + 1) != 0;
+        else if (!strcmp(line, "tear_limit")) {int v=atoi(eq+1);c->tear_limit=v==0||v==60||v==90?v:30;}
         else if (!strcmp(line, "sops"))
             c->sops = atoi(eq + 1) != 0;
         else if (!strcmp(line, "quit_combo"))
@@ -202,6 +206,7 @@ void config_load(struct config *c)
     c->right_min=c->right_min<0?0:c->right_min>30?30:c->right_min;
     c->left_max=c->left_max<50?50:c->left_max>100?100:c->left_max;
     c->right_max=c->right_max<50?50:c->right_max>100?100:c->right_max;
+    c->fast_decode=true;c->image_quality=1; /* removed options: always the fastest path (old files may hold other values) */
     if(!have_overlay_mode)c->overlay_mode=c->stats_overlay?3:0;
     c->stats_overlay=c->overlay_mode!=0;
     if (!((c->width==640 && c->height==480) ||
@@ -250,7 +255,7 @@ size_t config_serialize(const struct config *c,char *buf,size_t capacity)
         "# gpu (default), cpu, or cpu_hwcolor (experimental)\n"
         "renderer=%s\n"
         "# GPU renderer: wait for vertical blank before showing a frame (no tearing)\n"
-        "vsync=%d\n"
+        "vsync=%d\ntear_limit=%d\n"
         "sops=%d\n"
         "local_audio=%d\naudio_mode=%d\nmouse_speed=%d\nmouse_acceleration=%d\nmouse_scroll_ms=%d\n"
         "quit_combo=%d\n"
@@ -265,7 +270,7 @@ size_t config_serialize(const struct config *c,char *buf,size_t capacity)
         "aurora_enabled=%d\naurora_direct_enabled=%d\nartwork_cache_enabled=%d\nartwork_cache_mb=%d\naurora_cache_handling=%d\naurora_shortcuts_folder=%s\naurora_main_xex=%s\naurora_path=%s\naurora_default_profile=%s\n",
         c->host,c->host_uuid, c->width, c->height, c->fps, c->bitrate_kbps, c->packet_size, c->slice_count,
         c->fast_decode, c->renderer == 1 ? "cpu" : c->renderer == 2 ? "cpu_hwcolor" : "gpu",
-        c->vsync, c->sops, c->local_audio, c->audio_mode,c->mouse_speed,c->mouse_acceleration,c->mouse_scroll_ms, c->quit_combo, c->stick_deadzone, c->session_report,
+        c->vsync, c->tear_limit, c->sops, c->local_audio, c->audio_mode,c->mouse_speed,c->mouse_acceleration,c->mouse_scroll_ms, c->quit_combo, c->stick_deadzone, c->session_report,
         config_overlay_mode(c)!=0, c->diagnostic_log,config_overlay_mode(c),c->image_quality,c->history_enabled,
         c->user_profile,c->launch_cover_ms,c->launch_animation,config_profile_key(config_video_preset(c)),c->mdns_discovery?"true":"false",
         config_overlay_mode(c)==0?"off":config_overlay_mode(c)==1?"basic":config_overlay_mode(c)==2?"detailed":"developer",
@@ -348,7 +353,7 @@ bool config_reset_preferences(struct config *c)
 void config_apply_preset(struct config *c, int preset)
 {
     static const int modes[CONFIG_PROFILE_COUNT][4]={
-        {0,0,0,0},{1280,720,60,12000},{854,480,60,25000},
+        {0,0,0,0},{1280,720,60,15000},{854,480,60,25000},
         {1280,720,60,18000},{1280,720,30,12000},{1920,1080,24,8000},
         {1280,720,30,6000},{640,480,60,9000},{640,480,60,10000},{640,480,30,8000},{640,480,60,12000}
     };
