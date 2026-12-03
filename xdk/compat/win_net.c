@@ -147,5 +147,7 @@ void xdk_configure_moonlight_thread(const char *name)
     /* Video uses recvfrom(), not recv(). Never infer thread identity from a socket. */
     if (xdk_video_receiver_name(name))
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    else if (!strcmp(name, "InputSend"))    /* controller packets leave before the decoder threads' work */
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     xdk_audit_thread(name);
 }

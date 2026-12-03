@@ -82,8 +82,12 @@ static void VideoPingThreadProc(void* context) {
     }
 }
 
+// Test (MoonX360): drop this many of every 1000 received video packets, to exercise loss recovery.
+int LiTestVideoDropPermille;
+
 // Receive thread proc
 static void VideoReceiveThreadProc(void* context) {
+    uint32_t dropSeed = 12345;
     uint32_t perfRecvOrdinal=0;
     int err;
     int bufferSize, receiveSize, decryptedSize, minSize;
@@ -169,6 +173,12 @@ static void VideoReceiveThreadProc(void* context) {
             Limelog("Received first video packet after %d ms\n", waitingForVideoMs);
 
             firstDataTimeMs = PltGetMillis();
+        }
+
+        if (LiTestVideoDropPermille > 0) {
+            dropSeed = dropSeed * 1103515245 + 12345;
+            if ((int)((dropSeed >> 16) % 1000) < LiTestVideoDropPermille)
+                continue;
         }
 
 #ifndef LC_FUZZING

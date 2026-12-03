@@ -380,7 +380,7 @@ void gfx_launch_draw(D3DDevice *d,bool usable)
 extern "C" void launch_present(void)
 {
     D3DDevice *d=gfx_begin();gfx_launch_draw(d,false);
-    if(!gfx_system_ui_active())d->Present(NULL,NULL,NULL,NULL);gfx_end();
+    if(!gfx_system_ui_active())gfx_plain_present(d);gfx_end();
 }
 void gfx_launch_idle(D3DDevice *d)
 {
@@ -388,5 +388,5 @@ void gfx_launch_idle(D3DDevice *d)
     if(!launch_active()){gfx_launch_draw(d,false);return;}
     if(cover.revealing)return;
     gfx_launch_draw(d,false);
-    if(!gfx_system_ui_active())d->Present(NULL,NULL,NULL,NULL);
+    if(!gfx_system_ui_active())gfx_plain_present(d);
 }

@@ -67,7 +67,9 @@ H264_NO_RFI=os.environ.get('XDK_H264_NO_RFI','0')
 if H264_NO_RFI not in ('0','1'):raise SystemExit('XDK_H264_NO_RFI must be 0 or 1')
 H264_SINGLE_SLICE_REQUEST=os.environ.get('XDK_H264_SINGLE_SLICE_REQUEST','0')
 if H264_SINGLE_SLICE_REQUEST not in ('0','1'):raise SystemExit('XDK_H264_SINGLE_SLICE_REQUEST must be 0 or 1')
-IDENTITY_DEFS=['/D','XDK_WORKER_MAP_PREVIOUS='+str(int(WORKER_MAP=='previous')),
+# 1: Fast Decode deblocks on the GPU (gpu_deblock.cpp) instead of skipping the loop filter.
+GPU_DEBLOCK=os.environ.get('XDK_GPU_DEBLOCK','1')
+IDENTITY_DEFS=['/D','XDK_GPU_DEBLOCK='+GPU_DEBLOCK,'/D','XDK_WORKER_MAP_PREVIOUS='+str(int(WORKER_MAP=='previous')),
                '/D','XDK_SLICE_DISPATCH_BATCHED='+str(int(SLICE_DISPATCH=='batched')),
                '/D','XDK_OPTIMIZATION_AGGRESSIVE='+str(int(PROFILE=='aggressive')),
                '/D','LOW_LATENCY_INPUT='+LOW_LATENCY_INPUT,
@@ -95,6 +97,7 @@ def compile_one(job):
     headers += glob.glob(os.path.join(ROOT, "src", "*.h"))
     headers += glob.glob(os.path.join(ROOT, "src", "ui", "*.h"))
     headers += glob.glob(os.path.join(XDK_DIR, "src", "*.h"))
+    headers += glob.glob(os.path.join(XDK_DIR, "src", "gpu_*_shaders", "*.h"))
     signature = json.dumps([TOOLS["cl"], flags, ENV["INCLUDE"],
                             [(p, os.path.getmtime(p)) for p in headers]])
     previous = None
@@ -269,7 +272,7 @@ def target_app():
     shared = [os.path.join(ROOT, "src", f) for f in
               ("app.c", "config.c", "crypto.c", "http.c", "gamestream.c", "mdns.c", "mdns_net.c", "host_cache.c", "wake_net.c",
                "ui/canvas.c", "ui/font.c", "ui/draw.c", "ui/ui.c", "ui/image.c")]
-    platform = [os.path.join(SRC, f + ".cpp") for f in ("main_xdk", "gfx_xdk", "gfx_ui", "audio_xdk", "input_xdk", "video_cached", "gfx_stream_menu", "performance_xdk", "aurora_shortcuts_xdk")]
+    platform = [os.path.join(SRC, f + ".cpp") for f in ("main_xdk", "gfx_xdk", "gfx_ui", "audio_xdk", "input_xdk", "video_cached", "gfx_stream_menu", "performance_xdk", "aurora_shortcuts_xdk", "gpu_deblock", "gpu_idct")]
     flags = HOT + IDENTITY_DEFS + ["/FIxdk_compat.h", "/I", os.path.join(MLC, "src"), "/I", os.path.join(OPUS, "include")] + MBEDTLS_DEFS
     srcs = [(s, ["/TP"]) for s in shared + platform]
     # Only the video module sees FFmpeg's headers: FFmpeg's root has its own config.h.
@@ -283,7 +286,7 @@ def target_app():
 
 
 SDK_LIBS = ["xapilib.lib", "d3d9.lib", "d3dx9.lib", "xgraphics.lib", "xboxkrnl.lib", "xnet.lib",
-            "xaudio2.lib", "x3daudio.lib", "xmcore.lib", "xinput2.lib"]
+            "xaudio2.lib", "x3daudio.lib", "xmcore.lib", "xinput2.lib", "xauth.lib", "xhttp.lib"]
 
 
 def target_xex():

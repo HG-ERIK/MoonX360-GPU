@@ -18,6 +18,7 @@ struct config {
     int fast_decode; /* On/Off; format-5 value 2 loads as On */
     int renderer;       /* enum video_renderer: 0 GPU, 1 CPU, 2 CPU + display colour matrix */
     bool vsync;
+    int tear_limit;     /* V-Sync off: present threshold in percent, 0 = immediate (tears), else 30, 60 or 90 */
     bool sops;          /* let the host change its resolution to match */
     int quit_combo;     /* 0: LB+RB+L3+R3; 1: legacy combo, both held 2 s */
     int mouse_speed,mouse_acceleration,mouse_scroll_ms; /* global input options */

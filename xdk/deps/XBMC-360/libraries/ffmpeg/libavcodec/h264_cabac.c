@@ -1555,6 +1555,20 @@ static av_always_inline int get_cabac_cbf_ctx( H264Context *h, int cat, int idx,
     return base_ctx[cat] + ctx;
 }
 
+/* get_cabac_bypass, inlined: the residual loop keeps the CABAC state in registers (a call per bin stores and
+ * reloads it: a load-hit-store on the Xenon) */
+static av_always_inline int get_cabac_bypass_inline(CABACContext *c){
+    int range;
+    c->low += c->low;
+    if(!(c->low & CABAC_MASK))
+        refill(c);
+    range= c->range<<(CABAC_BITS+1);
+    if(c->low < range)
+        return 0;
+    c->low -= range;
+    return 1;
+}
+
 static av_always_inline void
 decode_cabac_residual_internal(H264Context *h, int16_t *block,
                                int cat, int n, const uint8_t *scantable,
@@ -1633,10 +1647,10 @@ decode_cabac_residual_internal(H264Context *h, int16_t *block,
 #define DECODE_SIGNIFICANCE( coefs, sig_off, last_off ) \
         for(last= 0; last < coefs; last++) { \
             uint8_t *sig_ctx = significant_coeff_ctx_base + sig_off; \
-            if( get_cabac( CC, sig_ctx )) { \
+            if( get_cabac_inline( CC, sig_ctx )) { \
                 uint8_t *last_ctx = last_coeff_ctx_base + last_off; \
                 index[coeff_count++] = last; \
-                if( get_cabac( CC, last_ctx ) ) { \
+                if( get_cabac_inline( CC, last_ctx ) ) { \
                     last= max_coeff; \
                     break; \
                 } \
@@ -1690,7 +1704,7 @@ decode_cabac_residual_internal(H264Context *h, int16_t *block,
  \
         int j= scantable[index[--coeff_count]]; \
  \
-        if( get_cabac( CC, ctx ) == 0 ) { \
+        if( get_cabac_inline( CC, ctx ) == 0 ) { \
             node_ctx = coeff_abs_level_transition[0][node_ctx]; \
             if( is_dc ) { \
                 ((type*)block)[j] = get_cabac_bypass_sign( CC, -1); \
@@ -1702,19 +1716,19 @@ decode_cabac_residual_internal(H264Context *h, int16_t *block,
             ctx = coeff_abs_levelgt1_ctx[is_dc && chroma422][node_ctx] + abs_level_m1_ctx_base; \
             node_ctx = coeff_abs_level_transition[1][node_ctx]; \
 \
-            while( coeff_abs < 15 && get_cabac( CC, ctx ) ) { \
+            while( coeff_abs < 15 && get_cabac_inline( CC, ctx ) ) { \
                 coeff_abs++; \
             } \
 \
             if( coeff_abs >= 15 ) { \
                 int j = 0; \
-                while(get_cabac_bypass( CC ) && j<30) { \
+                while(get_cabac_bypass_inline( CC ) && j<30) { \
                     j++; \
                 } \
 \
                 coeff_abs=1; \
                 while( j-- ) { \
-                    coeff_abs += coeff_abs + get_cabac_bypass( CC ); \
+                    coeff_abs += coeff_abs + get_cabac_bypass_inline( CC ); \
                 } \
                 coeff_abs+= 14; \
             } \
@@ -2318,6 +2332,7 @@ decode_intra_mb:
     }
     h->cur_pic.f.mb_type[mb_xy] = mb_type;
 
+    h->xbox_parallel_diagnostic.res_ticks -= __mftb();   /* parse profile: residual */
     if( cbp || IS_INTRA16x16( mb_type ) ) {
         const uint8_t *scan, *scan8x8;
         const uint32_t *qmul;
@@ -2420,6 +2435,7 @@ decode_intra_mb:
 
     h->cur_pic.f.qscale_table[mb_xy] = h->qscale;
     write_back_non_zero_count(h);
+    h->xbox_parallel_diagnostic.res_ticks += __mftb();
 
     return 0;
 }

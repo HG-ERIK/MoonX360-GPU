@@ -53,6 +53,10 @@ bool gfx_display_known(void);
 void gfx_ui_viewport(int cw,int ch,int ow,int oh,int *l,int *t,int *r,int *b);
 #define GFX_SHADER_YUV GFX_SHADER_YUV_FAST
 void gfx_draw_rect(D3DDevice *dev, int shader, float x0, float y0, float x1, float y1);
+void gfx_draw_rect_uv(D3DDevice *dev, int shader, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1);
+/* Present outside the video path (menus, UI). */
+void gfx_plain_present(D3DDevice *d);
+D3DPRESENT_PARAMETERS *gfx_present_params(void);
 void gfx_draw_layout_rect(D3DDevice *dev,int shader,float x0,float y0,float x1,float y1);
 int gfx_layout_width(void);
 /* Straight-alpha HUD draw restores all blend states; white-mask conversion is local to HUDs. */

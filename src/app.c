@@ -63,7 +63,6 @@
 static struct config cfg;
 static bool aurora_direct_active;
 static struct moonx_launch_data aurora_direct_data;
-static const char *selected_profile_name(void);
 static struct client_identity identity;
 static struct gs_server server;
 static bool have_identity;
@@ -89,7 +88,6 @@ static int navigation_pending=-1;
 static int settings_navigation_page=-1;
 static void host_options_menu(void);
 static void *quit_task(void *arg);
-static void hosts_menu(int page);
 static void manage_host(void);
 static bool host_details(void);
 static bool recover_host_ui(void);
@@ -99,9 +97,6 @@ static const char *host_alias(void);
 static const char *host_display_name(void);
 static const char *host_saved_identity(void);
 static unsigned profile_label_revision;
-static const char *game_profile_label(int id);
-static void game_profile_menu(int id);
-static void cycle_game_profile(int id,int direction);
 static bool wake_host(void);
 static struct home_art_cache home_art;
 static void ui_memory_menu(void);
@@ -115,12 +110,8 @@ static void artwork_cache_menu(void);
 static bool tab_key(int key,int page)
 {
     if(!(key&(LB_FLAG|RB_FLAG)))return false;
-    /* Shoulder navigation follows the four destinations drawn on every menu.
-     * Stream controls remain available from Home and Settings. */
-    static const int destinations[]={UI_HOME,UI_LIBRARY,UI_PAGE_COUNT,UI_SETTINGS};
-    int index=page==UI_HOME?0:page==UI_LIBRARY?1:page==UI_PAGE_COUNT?2:3;
-    index=(index+(key&LB_FLAG?3:1))%4;
-    navigation_pending=destinations[index];return true;
+    /* LB/RB switch between the two destinations drawn on every menu: Home and Client Settings. */
+    navigation_pending=page==UI_SETTINGS?UI_HOME:UI_SETTINGS;return true;
 }
 
 /* ------------------------------------------------------------ input */
@@ -477,14 +468,6 @@ static const char *host_display_name(void)
     int i=selected_host_index();if(i>=0){const struct cached_host *h=hosts.hosts+i;return h->alias[0]?h->alias:h->name[0]?h->name:"Your streaming PC";}
     return "Your streaming PC";
 }
-static const char *game_profile_label(int id)
-{
-    static char label[160];int index=binding_find(&game_bindings,host_key(),id);
-    if(index<0)return selected_profile_name();
-    const char *token=game_bindings.items[index].profile;
-    const char *name=!strncmp(token,"user:",5)?token+5:ui_translate(config_preset_name(atoi(token+8)));
-    snprintf(label,sizeof(label),"%s",name);return label;
-}
 static const char *host_key(void)
 {
     static char key[96];const char *uuid=cfg.host_uuid;
@@ -783,7 +766,7 @@ static void pointer_settings_menu(void)
         struct ui_setting rows[]={{"Mouse sensitivity",speed,"25-200%. Small movements accumulate instead of being discarded."},
             {"Mouse acceleration",cfg.mouse_acceleration?"On":"Off","Optional extra speed near the edge of the stick."},
             {"Scroll interval",scroll,"50-400 ms per wheel step."},
-            {"Quick menu","Back + L3","Opens during streaming. A selects, B resumes. The full exit shortcut keeps priority."},
+            {"Quick menu","Back + Start","Opens during streaming. A selects, B resumes. The full exit shortcut keeps priority."},
             {"Remote input","Back + R3","USB keyboard forwarding is suspended while the quick menu or Guide is open."}};
         int kinds[]={UI_OPTION_CYCLE,UI_OPTION_TOGGLE,UI_OPTION_CYCLE,UI_OPTION_INFO,UI_OPTION_INFO};
         ui_draw_settings_options("Remote mouse and keyboard",rows,kinds,5,selected);ui_present();int key=wait_button();
@@ -844,166 +827,12 @@ static bool edit_profile_name(char name[CONFIG_PROFILE_NAME_BYTES])
         }
     }
 }
-static bool edit_search_query(char text[CONFIG_PROFILE_NAME_BYTES])
-{
-#ifdef _XBOX
-    int result=plat_edit_text(text,CONFIG_PROFILE_NAME_BYTES,"Search library");
-    if(result>=0)return result!=0;
-#endif
-    return edit_profile_name(text);
-}
-static void save_current_profile(void)
-{
-    struct user_profiles profiles;memset(&profiles,0,sizeof(profiles));profiles.slot=-1;
-    config_profiles_load(&profiles);
-    if(profile_links_pending() || profiles.read_only || profiles.count>=CONFIG_USER_PROFILE_MAX) {
-        message(ICON_ERROR,"Profile not saved","Check storage, profile limit and name. Existing profiles were preserved.");return;
-    }
-    char name[CONFIG_PROFILE_NAME_BYTES];
-    for(int number=1;;number++) {
-        snprintf(name,sizeof(name),ui_translate("My profile %d"),number);bool used=false;
-        for(int i=0;i<profiles.count;i++)if(!strcmp(name,profiles.items[i].name))used=true;
-        if(!used)break;
-    }
-    if(!edit_profile_name(name))return;
-    if(!config_profiles_create(&profiles,&cfg,name)) {
-        message(ICON_ERROR,"Profile not saved","Check storage, profile limit and name. Existing profiles were preserved.");return;
-    }
-    profile_label_revision++;
-    struct config next=cfg;config_profiles_apply(&profiles,profiles.count-1,&next);
-    if(config_save(&next))cfg=next;
-    else message(ICON_ERROR,"Profile not applied","Profile saved, but the current selection could not be saved. Select it in Stream Profile.");
-}
-static void cycle_stream_profile(int direction)
-{
-    struct user_profiles profiles;memset(&profiles,0,sizeof(profiles));profiles.slot=-1;
-    config_profiles_load(&profiles);
-    if(profile_links_pending()) {
-        message(ICON_ERROR,"Profiles not loaded","Could not read profiles, or unknown version. Existing files were preserved.");return;
-    }
-    if(profiles.read_only)profiles.count=0;
-    struct config next=cfg;
-    if(!config_cycle_profile(&profiles,&next,direction))return;
-    if(config_save(&next)){cfg=next;return;}
-    message(ICON_ERROR,"Profile not applied","Could not save settings. Current selection was preserved.");
-}
 static void settings_menu(void);
-static bool profile_editor_active,profile_editor_save;
 static bool confirm_action(const char *title,const char *text,const char *action)
 {
     /* Append one modal to the current scene. No background input is dispatched. */
     ui_draw_confirm(title,text,action);ui_present();
     for(;;){int key=wait_button();if(key&B_FLAG)return false;if(key&A_FLAG)return true;}
-}
-static void edit_stream_profile(struct user_profiles *profiles,int user,int factory)
-{
-    struct config original=cfg;
-    if(user>=0)config_profiles_apply(profiles,user,&cfg);else config_select_factory(&cfg,factory);
-    profile_editor_active=true;profile_editor_save=false;
-    settings_initial_group=SETTINGS_STREAM;settings_menu();
-    profile_editor_active=false;
-    struct config edited=cfg;cfg=original;
-    if(profile_editor_save) {
-        if(user<0) {cfg=edited;save_current_profile();if(!cfg.user_profile[0])cfg=original;}
-        else {
-            struct user_profiles next=*profiles;config_profile_capture(&next.items[user].options,&edited);
-            bool active=config_profiles_selected(profiles,&original)==user;
-            if(!config_profiles_save(profiles,&next))
-                message(ICON_ERROR,"Profile not saved","Could not save profile settings. Existing profile was preserved.");
-            else {
-                profile_label_revision++;
-                if(active) {
-                    struct config selected=original;config_profiles_apply(profiles,user,&selected);
-                    if(config_save(&selected))cfg=selected;
-                    else message(ICON_ERROR,"Profile not applied","Profile saved, but the current selection could not be saved. Select it in Stream Profile.");
-                }
-            }
-        }
-    }
-    settings_navigation_page=UI_STREAM;ui_set_settings_context(UI_STREAM,SETTINGS_STREAM);
-}
-static void stream_profile_menu(void)
-{
-    struct user_profiles profiles;memset(&profiles,0,sizeof(profiles));profiles.slot=-1;
-    config_profiles_load(&profiles);
-    if(profiles.read_only || profile_links_pending()) {
-        message(ICON_ERROR,"Profiles not loaded","Could not read profiles, or unknown version. Existing files were preserved.");return;
-    }
-    profile_label_revision++;
-    int personal=config_profiles_selected(&profiles,&cfg),factory=config_match_factory(&cfg);
-    const int factories=CONFIG_PROFILE_COUNT-1;
-    int selected=personal>=0?factories+personal:factory>0?factory-1:0;
-    for(;;) {
-        if(navigation_pending>=0)return;
-        int count=factories+profiles.count+1;
-        if(selected>=count)selected=count-1;
-        struct ui_setting rows[CONFIG_PROFILE_COUNT+CONFIG_USER_PROFILE_MAX];
-        char summaries[CONFIG_PROFILE_COUNT+CONFIG_USER_PROFILE_MAX][100];
-        for(int i=0;i<count-1;i++) {
-            struct config preview=cfg;
-            if(i<factories){config_select_factory(&preview,i+1);rows[i].label=ui_translate(config_preset_name(i+1));}
-            else {config_profiles_apply(&profiles,i-factories,&preview);rows[i].label=profiles.items[i-factories].name;}
-            snprintf(summaries[i],sizeof(summaries[i]),"%dx%d | %d FPS | %.1f Mbps",preview.width,preview.height,preview.fps,preview.bitrate_kbps/1000.0);
-            rows[i].value=summaries[i];rows[i].help=i+1==CONFIG_PROFILE_1080_SMOOTH?"Experimental: performance may drop on Xbox 360.":"Applies on the next connection.";
-        }
-        rows[count-1].label=ui_translate("Save current as new profile");rows[count-1].value="Save";rows[count-1].help="Save effective stream, decoder, presentation and audio parameters as a new named profile.";
-        ui_draw_profiles(rows,count,selected,factories);ui_present();int key=wait_button();
-        if(key&B_FLAG)return;
-        if(key&UP_FLAG)selected=(selected+count-1)%count;if(key&DOWN_FLAG)selected=(selected+1)%count;
-        if(selected==count-1){if(key&A_FLAG){save_current_profile();config_profiles_load(&profiles);}continue;}
-        int user=selected-factories,choice=selected+1;
-        if(key&X_FLAG){edit_stream_profile(&profiles,user,choice);config_profiles_load(&profiles);continue;}
-        int action=0;
-        if(key&Y_FLAG) {
-            int actions=user>=0?4:3;
-            for(;;) {
-                struct ui_setting menu[4]={{"Use profile",rows[selected].label,rows[selected].help},
-                    {"Edit settings","Open","Changes apply only when saved."},
-                    {user>=0?"Rename":"Save as new profile",user>=0?"Edit":"Save","Factory presets remain unchanged."},
-                    {"Delete","Confirm...","Deletes only this saved profile. Factory presets stay available."}};
-                const int kinds[]={UI_OPTION_ACTION,UI_OPTION_OPEN,UI_OPTION_ACTION,UI_OPTION_ACTION};
-                ui_draw_settings_options("Profile actions",menu,kinds,actions,action);ui_present();int k=wait_button();
-                if(k&B_FLAG){action=-1;break;}if(k&UP_FLAG)action=(action+actions-1)%actions;if(k&DOWN_FLAG)action=(action+1)%actions;
-                if(k&A_FLAG)break;
-            }
-            if(action<0)continue;
-            if(action==1){edit_stream_profile(&profiles,user,choice);config_profiles_load(&profiles);continue;}
-            if(user<0 && action==2){struct config original=cfg;config_select_factory(&cfg,choice);save_current_profile();if(!cfg.user_profile[0])cfg=original;config_profiles_load(&profiles);continue;}
-            if(user>=0 && action>=2) {
-                char name[CONFIG_PROFILE_NAME_BYTES];name[0]=0;
-                if(action==2){strcpy(name,profiles.items[user].name);if(!edit_profile_name(name))continue;}
-                else {char text[240];snprintf(text,sizeof(text),ui_translate("\"%s\" will be permanently deleted."),profiles.items[user].name);if(!confirm_action("Delete profile?",text,"Delete"))continue;}
-                if(!profile_links_change(&profiles,&game_bindings,&cfg,user,name)) {
-                    char diagnostic[192];snprintf(diagnostic,sizeof(diagnostic),"[PROFILE] UI operation=%s failed phase=%s errno=%d count=%d active=%d\n",*name?"rename":"delete",profile_link_stage,errno,profiles.count,config_profiles_selected(&profiles,&cfg));plat_log(diagnostic);plat_diagnostics_flush();
-                    message(ICON_ERROR,"Profile not saved","Storage operation failed. Existing memory was preserved. Restart to recover any pending profile update.");return;
-                }
-                profile_label_revision++;
-                if(!name[0] && selected>=factories+profiles.count)selected=factories+profiles.count-1;
-                continue;
-            }
-            key=A_FLAG;
-        }
-        if(key&A_FLAG) {
-            struct config next=cfg;
-            if(user<0)config_select_factory(&next,choice);else config_profiles_apply(&profiles,user,&next);
-            if(config_save(&next)){cfg=next;return;}
-            message(ICON_ERROR,"Profile not applied","Could not save settings. Current selection was preserved.");
-        }
-    }
-}
-static const char *selected_profile_name(void)
-{
-    static char name[96],previous_name[CONFIG_PROFILE_NAME_BYTES];
-    static struct stream_options previous;static int language=-1;static bool valid;static unsigned revision;
-    struct stream_options current;config_profile_capture(&current,&cfg);
-    if(valid && revision==profile_label_revision && language==cfg.language && !memcmp(&current,&previous,sizeof(current)) && !strcmp(previous_name,cfg.user_profile))return name;
-    previous=current;revision=profile_label_revision;language=cfg.language;strcpy(previous_name,cfg.user_profile);valid=true;
-    struct user_profiles profiles;memset(&profiles,0,sizeof(profiles));
-    if(!config_profiles_load(&profiles))profiles.count=0;
-    int selected=config_profiles_selected(&profiles,&cfg);
-    if(selected>=0)snprintf(name,sizeof(name),"%s",profiles.items[selected].name);
-    else snprintf(name,sizeof(name),"%s",ui_translate(config_preset_name(config_match_factory(&cfg))));
-    return name;
 }
 #ifdef _XBOX
 static void choose_wallpaper(void);
@@ -1012,7 +841,7 @@ static void choose_wallpaper(void){message(ICON_INFO,"Choose wallpaper","Copy ho
 #endif
 static void appearance_menu(void)
 {
-    static const char *backgrounds[]={"MoonX360","Midnight","Solid graphite","Custom wallpaper","Focused game art"};
+    static const char *backgrounds[]={"MoonX360","Midnight","Solid graphite","Custom wallpaper"};
     static const char *accents[]={"Xbox green","Ocean blue","Warm amber","Soft violet"};
     int selected=0,location=ui_location_enter("Customize Home");
     for(;;) {
@@ -1032,7 +861,7 @@ static void appearance_menu(void)
         if(key&DOWN_FLAG)selected=(selected+1)%7;
         if(key&(A_FLAG|LEFT_FLAG|RIGHT_FLAG)) {
             int direction=(key&LEFT_FLAG)?-1:1;
-            if(selected==0)cfg.ui_background=(cfg.ui_background+direction+5)%5;
+            if(selected==0)cfg.ui_background=(cfg.ui_background+direction+4)%4;
             if(selected==1)cfg.ui_accent=(cfg.ui_accent+direction+4)%4;
             if(selected==2)cfg.ui_motion=!cfg.ui_motion;
             if(selected==3)cfg.menu_sounds=!cfg.menu_sounds;
@@ -1108,22 +937,21 @@ static void settings_menu(void)
     settings_initial_group=-1;
     settings_navigation_page=stream_page?UI_STREAM:UI_SETTINGS;
     ui_set_settings_context(settings_navigation_page,settings_pages[page].category);
-    int location=ui_location_enter(stream_page?"Stream":"Settings");
+    int location=ui_location_enter(stream_page?"Stream Settings":"Client Settings");
     if(page!=MENU_STREAM && page!=MENU_SETTINGS)tokens[page]=ui_location_enter(settings_pages[page].title);
     for (;;) {
         if(navigation_pending>=0)break;
         ui_set_settings_context(settings_navigation_page,settings_pages[page].category);
-        if(profile_editor_active && profile_editor_save)break;
         int sel=focus[page];
         static const char *labels[SET_COUNT] = {
-            "Video resolution", "Frames per second (FPS)", "Video bitrate (Mbps)", "Fast decode", "Renderer", "V-Sync",
+            "Video resolution", "Frames per second (FPS)", "Video bitrate (Mbps)", "Fast decode", "Renderer", "V-Sync (+~10 ms delay)",
             "Optimize game settings", "Play audio on PC", "Decoder benchmark",
             "Stream Profile", "Disconnect shortcut", "Calibrate sticks", "Save session report",
             "RTP packet size",
             "On-screen statistics", "Diagnostic capture", "View logs", "H.264 slices", "Bitrate comparisons",
             "Image quality", "Record session history", "Recent sessions", "Performance analysis",
             "Find PCs automatically (mDNS)", "UI resources", "Recovery information", "Network diagnostics",
-            "Streaming recommendations", "Detected video output", "App resolution", "Interface layout", "Language", "CPU layout", "Decode workers", "Restart Xbox", "Shut down Xbox", "Profile management", "Xbox audio output", "Remote mouse and keyboard", "Save profile", "Launch coverage", "Latency diagnostics", "Periodic picture refresh", "UI safe area", "CRT Interlace Clarity (Experimental)", "CRT TV app layout", "Restore previous app display", "Refresh smoothing", "Smoothing strength",
+            "Streaming recommendations", "Detected video output", "App resolution", "Interface layout", "Language", "CPU layout", "Decode workers", "Restart Xbox", "Shut down Xbox", "Profile management", "Xbox audio output", "Remote mouse and keyboard", "Save profile", "Launch coverage", "Latency diagnostics", "Periodic picture refresh", "UI safe area", "CRT Interlace Clarity (Experimental)", "CRT TV app layout", "Restore previous app display", "Refresh smoothing", "Smoothing strength", "Tear limit", "Video decoder",
         };
         static const char *helps[SET_COUNT] = {
             "Requested host resolution. Compare measured decode and queue time on hardware; lower resolution alone does not guarantee better performance.",
@@ -1133,7 +961,7 @@ static void settings_menu(void)
             "On skips H.264 deblocking for speed. Off retains automatic partial recovery under overload. Changing it selects Custom. Next connection.",
             "GPU: the Xenos GPU converts and scales each frame (fastest). CPU modes are fallbacks if "
             "the GPU path misbehaves.",
-            "Wait for the TV's refresh before showing a frame (no tearing). Off gives slightly lower latency.",
+            "Waits for the TV's refresh so the picture does not tear. Costs about 10 ms of delay. Off shows pictures sooner and may tear.",
             "Sends the standard GameStream sops=1 optimization request. Resolution/FPS use mode=WxHxFPS; host support determines game/display changes.",
             "Also play the game's audio on the host PC's speakers.",
             "Decodes the recording of your first stream with and without the console's vector "
@@ -1187,6 +1015,8 @@ static void settings_menu(void)
             "Restore only the app target, layout and UI margin saved before CRT setup. Other preferences remain unchanged. App restart required.",
             "Off by default. GPU Smooth (Experimental) mixes two raw YUV pictures for two presentations after a selected decoded IDR. Cached pipeline and an extra YUV slot are required. Failure bypasses to Fast. Check smoothing-session.txt for actual blended Present calls. Next session.",
             "Low uses at most 10% then 4% previous picture; Medium at most 15% then 7%. Motion/difference gates may bypass. This heuristic cannot guarantee clean history. Does not change refresh frequency. Next session.",
+            "Lower means fewer tears but more delay: 30 adds about 10 ms, 90 almost nothing. Off never waits and tears often.",
+            "H.264 is decoded by the Xbox 360 GPU (the CPU only parses the stream). There is no software fallback.",
         };
         char val[SET_COUNT][128];
         snprintf(val[SET_REFRESH_SMOOTHING],128,"%s",cfg.refresh_smoothing?"GPU Smooth (Experimental)":"Off");
@@ -1226,13 +1056,12 @@ static void settings_menu(void)
         snprintf(val[SET_FAST],48,"%s",fast_decode_name(XDK_H264_REFERENCE_MODE==1?0:effective.fast_decode));
         snprintf(val[SET_RENDERER], 48, "%s", cfg.renderer == RENDERER_GPU ? "GPU" :
                  cfg.renderer == RENDERER_CPU ? "CPU" : "CPU + colour matrix");
+        snprintf(val[SET_DECODER_INFO], 48, "GPU (hardware accelerated)");
         snprintf(val[SET_VSYNC], 48, "%s", cfg.vsync ? "On" : "Off");
+        snprintf(val[SET_TEAR_LIMIT], 48, cfg.tear_limit ? "%d %%" : "Off", cfg.tear_limit);
         snprintf(val[SET_SOPS], 48, "%s", cfg.sops ? "On" : "Off");
         snprintf(val[SET_AUDIO], 48, "%s", cfg.local_audio ? "On" : "Off");
         snprintf(val[SET_BENCH],48,"Run test");
-        {
-            snprintf(val[SET_PRESET], 128, "%s", selected_profile_name());
-        }
         snprintf(val[SET_EXIT], 48, "%s", cfg.quit_combo == 1 ? "Back+Start+LB+RB" : "LB+RB+L3+R3");
         snprintf(val[SET_DEADZONE], 48, "L %d-%d%% | R %d-%d%%", cfg.left_min,cfg.left_max,cfg.right_min,cfg.right_max);
         snprintf(val[SET_ADAPTIVE],48,"%s",cfg.adaptive_quality?"Recommendations":"Off");
@@ -1269,8 +1098,8 @@ static void settings_menu(void)
         for (i = 0; i < SETTINGS_ENTRY_COUNT; i++) {
             const struct settings_menu_entry *entry=settings_entries+i;
             if(entry->page!=page)continue;
-            if(profile_editor_active && (entry->setting==SET_PRESET || entry->setting==SET_LAUNCH_COVER))continue;
             int id=entry->setting;
+            if(id==SET_TEAR_LIMIT && cfg.vsync)continue;
             if(id<0) {
                 int child=entry->child;
 #ifndef _XBOX
@@ -1290,14 +1119,10 @@ static void settings_menu(void)
                 continue;
             rows[n].label = labels[id];
             rows[n].value = id==SET_DISPLAY_INFO?display_info:val[id];
-            rows[n].help = id==SET_PRESET?profile_summary:helps[id];
+            rows[n].help = helps[id];
             kinds[n]=settings_kind(id);children[n]=-1;map[n++] = id;
         }
 
-        if(profile_editor_active && page==MENU_STREAM) {
-            rows[n].label="Save profile changes";rows[n].value="Save";rows[n].help="B cancels unsaved changes. Factory presets can only be saved as a new profile.";
-            kinds[n]=UI_OPTION_ACTION;children[n]=-1;map[n++]=SET_SAVE_PROFILE;
-        }
         if(sel>=n)sel=focus[page]=n-1;
         ui_draw_settings_options(settings_pages[page].title,rows,kinds,n,sel);
         ui_present();
@@ -1322,10 +1147,13 @@ static void settings_menu(void)
             int child=children[sel];
             int branch=ui_location_enter(settings_pages[child].title);
             switch(child) {
-            case MENU_HOSTS:hosts_menu(UI_SETTINGS);break;
-            case MENU_HOST_DETAILS:host_details();break;
-            case MENU_CONNECTION_TEST:refresh_server();if(!server_ok)recover_host_ui();break;
-            case MENU_ABOUT_INFO:message(ICON_INFO,"MoonX360 v0.2.4","MoonX360 / Xbox 360. Based on Xenonlight and Moonlight (GPLv3). Components: FFmpeg, mbedTLS, Opus, ENet, nanors and stb. Inter Regular/Semibold: SIL Open Font License. Full licenses are included in the release package and source tree.");break;
+            case MENU_CONNECTION_TEST:
+                if(!cfg.host[0]){message(ICON_INFO,"Connection test","No PC selected. Open a PC on Home first.");break;}
+                refresh_server();
+                if(server_ok)message(ICON_CHECK,"Connection test",server.paired?"The PC answers and is paired.":"The PC answers, but this console is not paired yet.");
+                else message(ICON_ERROR,"Connection test",server_error[0]?server_error:"The PC does not answer.");
+                break;
+            case MENU_ABOUT_INFO:message(ICON_INFO,"MoonX360 GPU v0.1 beta","MoonX360 / Xbox 360. Based on Xenonlight and Moonlight (GPLv3). Components: FFmpeg, mbedTLS, Opus, ENet, nanors and stb. Inter Regular/Semibold: SIL Open Font License. Full licenses are included in the release package and source tree.");break;
             case MENU_APPEARANCE:appearance_menu();break;
             case MENU_STREAM_UI:overlay_options_menu();break;
             case MENU_RESTART_APP:maintenance_menu(1);break;
@@ -1373,8 +1201,6 @@ static void settings_menu(void)
                 cfg.packet_size = sizes[packet];
                 break;
             }
-            case SET_PRESET:if(b&A_FLAG)stream_profile_menu();else cycle_stream_profile(d);break;
-            case SET_SAVE_PROFILE:if(b&A_FLAG){if(profile_editor_active)profile_editor_save=true;else save_current_profile();}break;
             case SET_LAUNCH_COVER:
                 if(b&A_FLAG)launch_defaults_menu();
                 else {
@@ -1426,6 +1252,7 @@ static void settings_menu(void)
             case SET_FAST: config_customize_stream(&cfg);cfg.fast_decode = !cfg.fast_decode; break;
             case SET_RENDERER: cfg.renderer = (cfg.renderer + d + RENDERER_COUNT) % RENDERER_COUNT; break;
             case SET_VSYNC: cfg.vsync = !cfg.vsync; break;
+            case SET_TEAR_LIMIT: {static const int steps[]={30,60,90,0};int k=0;for(int j=0;j<4;j++)if(cfg.tear_limit==steps[j])k=j;cfg.tear_limit=steps[(k+d+4)%4];break;}
             case SET_SOPS: cfg.sops = !cfg.sops; break;
             case SET_AUDIO_MODE: cfg.audio_mode=!cfg.audio_mode; break;
             case SET_AUDIO: cfg.local_audio = !cfg.local_audio; break;
@@ -1437,7 +1264,7 @@ static void settings_menu(void)
             ui_location_restore(branch);
         }
     }
-    if (!profile_editor_active && !config_save(&cfg))
+    if (!config_save(&cfg))
         message(ICON_INFO, "Settings kept for this session", "Couldn't save moonlight.ini. Check that the app folder is writable.");
     ui_set_exit_shortcut(cfg.quit_combo);
     ui_location_restore(location);
@@ -1783,7 +1610,7 @@ static void save_latency_capture(const struct video_stats *first,const struct vi
     char report[6144];size_t used=0;
 #define CAP(...) do {if(used<sizeof(report)){int wrote=snprintf(report+used,sizeof(report)-used,__VA_ARGS__);if(wrote<0)return;used+=(size_t)wrote;}} while(0)
     CAP("MoonX360 latency capture\nwindow_ms=%u\nprofile=%s\nresolution=%dx%d\nrequested_fps=%d\nnegotiated_fps=unknown (host does not expose it)\nbitrate_kbps=%d\npacket_size=%d\nrequested_slices=%d (0=Auto)\nhost_type=%s\nvsync=%d\n",
-        ms,selected_profile_name(),cfg.width,cfg.height,cfg.fps,cfg.bitrate_kbps,cfg.packet_size,
+        ms,"Stream",cfg.width,cfg.height,cfg.fps,cfg.bitrate_kbps,cfg.packet_size,
         cfg.slice_count,gs_host_type_name(server.metadata.type),cfg.vsync);
     CAP("fps_complete_rtp=%.3f\nfps_decoder_callback=%.3f\nfps_decoded=%.3f\nfps_present_calls=%.3f\n",
         last_capture_rates[0],last_capture_rates[1],last_capture_rates[2],last_capture_rates[3]);
@@ -1972,7 +1799,7 @@ static bool stream_once(int app_id, const char *app_title)
     for(int pin=0;pin<4;pin++)launch_pair_pin[pin]=(char)('0'+pin_random[pin]%10);launch_pair_pin[4]=0;
     launch_ui_started=plat_now_ms();ui_launch_begin(&launch_app,launch_ui_started,cfg.launch_animation);
     ui_launch_pair_pin(launch_pair_pin);
-    ui_launch_session(selected_profile_name(),cfg.width,cfg.height,cfg.fps,cfg.bitrate_kbps);
+    ui_launch_session("Stream",cfg.width,cfg.height,cfg.fps,cfg.bitrate_kbps);
     ui_launch_crt_note(config_crt_profile(&cfg) && plat_crt_output_status()!=1);
     /* Capture origin and hide the original tile before freezing borrowed commands.
      * Then prioritize its artwork before the expensive GPU preparation. */
@@ -2114,7 +1941,7 @@ static bool stream_once(int app_id, const char *app_title)
     config_profile_capture(&effective,&cfg);
     vo.fast_decode = effective.fast_decode!=0;
     vo.renderer = cfg.renderer;
-    vo.vsync = cfg.vsync;
+    vo.vsync = cfg.vsync;vo.tear_limit = cfg.tear_limit;
     vo.stats_overlay = cfg.stats_overlay && plat_has_diagnostics();
     vo.overlay_mode=config_overlay_mode(&cfg);
     vo.shader_mode=effective.image_quality;
@@ -2508,16 +2335,7 @@ static void stream(int app_id, const char *app_title)
     char selected_title[64];history_text(selected_title,sizeof(selected_title),app_title);
     if(!prepare_selected_app(app_id))return;
     struct config requested=cfg;
-    int binding=aurora_direct_active && aurora_direct_data.profile_id[0]?-1:binding_find(&game_bindings,host_key(),app_id);
-    if(binding>=0) {
-        const char *name=game_bindings.items[binding].profile;
-        if(!strncmp(name,"factory:",8))config_apply_preset(&cfg,atoi(name+8));
-        else if(!strncmp(name,"user:",5)) {
-            struct user_profiles profiles;memset(&profiles,0,sizeof(profiles));bool applied=false;
-            if(config_profiles_load(&profiles))for(int i=0;i<profiles.count;i++)if(!strcmp(profiles.items[i].name,name+5))applied=config_profiles_apply(&profiles,i,&cfg);
-            if(!applied)message(ICON_INFO,"Game profile unavailable","The assigned saved profile is missing or unreadable. Current stream settings will be used.");
-        }
-    }
+    /* Stream profiles are gone: saved profile files and per-game bindings are ignored. */
 #ifdef _XBOX
     offer_stream_environment();
 #endif
@@ -3382,47 +3200,12 @@ static void clear_apps(void)
     memset(app_art,0,sizeof(app_art));memset(art_generation,0,sizeof(art_generation));art_version++;art_memory();
 }
 
-static int library_map(int filter,int map[MAX_APPS])
-{
-    int n=0;
-    if(filter==0) {
-        for(int h=0;h<session_history.count;h++) {
-            const struct session_record *r=session_history.records+h;if(strcmp(r->host,host_key()))continue;
-            for(int i=0;i<app_count;i++)if(apps[i].id==r->app_id) {
-                bool duplicate=false;for(int j=0;j<n;j++)if(map[j]==i)duplicate=true;
-                if(!duplicate)map[n++]=i;break;
-            }
-        }
-    } else for(int i=0;i<app_count;i++) {
-        if(filter==1 && !library_favorite_has(&favorites,host_key(),apps[i].id))continue;
-        if(filter==3 && !library_desktop(apps[i].name))continue;
-        map[n++]=i;
-    }
-    if(library_query[0]){int kept=0;for(int j=0;j<n;j++)if(feature_search(apps[map[j]].name,library_query))map[kept++]=map[j];n=kept;}
-    return n;
-}
-static void draw_apps(int sel,int filter,const int *map,int count)
-{
-    static const char *filters[]={"Recent","Favorites","All Apps","Desktop"};
-    struct ui_app views[MAX_APPS];struct ui_host h=host_view();
-    for(int i=0;i<count;i++) {int index=map[i];views[i].name=apps[index].name;views[i].art=app_art[index];
-        views[i].generation=art_generation[index];
-        views[i].running=server.current_game==apps[index].id;
-        views[i].favorite=library_favorite_has(&favorites,host_key(),apps[index].id);}
-    char title[100];snprintf(title,sizeof(title),"%s%s%s",ui_translate(filters[filter]),library_query[0]?" / ":"",library_query);ui_draw_library(&h,views,count,sel,title);ui_focus_tick(plat_now_ms());ui_present();
-}
-
 static void stop_art_loader(plat_thread **loader)
 {
     if(*loader){plat_atomic_store(&art_streaming,1);plat_atomic_store(&art_io_cancel,1);plat_atomic_store(&art_cancel,1);plat_thread_join(*loader);*loader=NULL;}
     if(art_job.slot>=0 && art_job.slot<UI_COVER_LIMIT)art_cache.items[art_job.slot].inflight=false;
     free(art_result);art_result=NULL;plat_atomic_store(&art_request,-1);plat_atomic_store(&art_ready,-1);
     plat_atomic_store(&art_finished,0);plat_atomic_store(&art_persist,0);art_persist_pixels=NULL;
-}
-static void log_launch_settings_failure(const struct launch_settings *prefs)
-{
-    char line[200];snprintf(line,sizeof(line),"[STORAGE] Launch Coverage stage=%d errno=%d expected=%u verified=%u readonly=%d\n",
-        prefs->error,prefs->system_error,(unsigned)prefs->expected,(unsigned)prefs->actual,prefs->read_only);plat_log(line);plat_diagnostics_flush();
 }
 static void launch_defaults_menu(void)
 {
@@ -3445,176 +3228,7 @@ static void launch_defaults_menu(void)
         }
     }
 }
-static void launch_settings_menu(int id)
-{
-    struct launch_settings prefs;launch_settings_load(&prefs);int i=launch_setting_find(&prefs,host_key(),id);
-    int seconds=i>=0?prefs.items[i].seconds:-1,desktop=i>=0?prefs.items[i].desktop:0,sel=0;
-    for(;;) {
-        char value[64];if(seconds<0)snprintf(value,sizeof(value),"%s (%d s)",ui_translate("Inherit"),cfg.launch_cover_ms/1000);else snprintf(value,sizeof(value),"%d s",seconds);
-        struct ui_setting rows[]={{"Launch coverage",value,"Cover time after first decoded frame. This timer does not detect game readiness."},
-            {"Desktop application",desktop?"On":"Off","Explicit host/app ID flag. Desktop and resumed sessions skip the extra wait."},
-            {"Save","Save","Save only this host and application."}};
-        ui_draw_settings_page("Launch coverage",rows,3,sel);ui_present();int key=wait_button();
-        if(key&B_FLAG)return;if(key&UP_FLAG)sel=(sel+2)%3;if(key&DOWN_FLAG)sel=(sel+1)%3;
-        if(key&(A_FLAG|LEFT_FLAG|RIGHT_FLAG)) {
-            if(sel==0)seconds=(seconds+((key&LEFT_FLAG)?11:1)+1)%12-1;
-            else if(sel==1)desktop=!desktop;
-            else if(key&A_FLAG){if(launch_settings_save(&prefs,host_key(),id,seconds,desktop))return;log_launch_settings_failure(&prefs);message(ICON_ERROR,"Settings not saved",launch_settings_problem(&prefs));}
-        }
-    }
-}
-static bool app_details_for(int id,const char *name,int index) {
-    int selected=0,location=ui_location_enter_raw(name);
-    for(;;) {
-        struct ui_host h=host_view();struct ui_app a;
-        a.name=name;a.art=index>=0?app_art[index]:NULL;a.running=server.current_game==id;
-        a.favorite=library_favorite_has(&favorites,host_key(),id);a.generation=index>=0?art_generation[index]:0;
-        struct launch_settings prefs;launch_settings_load(&prefs);int pref=launch_setting_find(&prefs,host_key(),id);
-        int seconds=pref>=0?prefs.items[pref].seconds:-1;
-        char coverage[40];snprintf(coverage,sizeof(coverage),"%d s%s%s%s",seconds>=0?seconds:cfg.launch_cover_ms/1000,seconds<0?" (":"",seconds<0?ui_translate("Inherit"):"",seconds<0?")":"");
-        ui_app_details_aurora(cfg.aurora_enabled,
-#ifdef _XBOX
-            aurora_shortcut_find(host_saved_identity(),id)>=0
-#else
-            false
-#endif
-        );
-        ui_draw_app_details(&h,&a,game_profile_label(id),coverage,selected);ui_present();
-        int key=wait_button();if(key&B_FLAG)return (ui_location_restore(location),false);
-        if(tab_key(key,UI_LIBRARY))return (ui_location_restore(location),false);
-        int detail_count=cfg.aurora_enabled?7:6;
-        if(key&UP_FLAG)selected=(selected+detail_count-1)%detail_count;if(key&DOWN_FLAG)selected=(selected+1)%detail_count;
-        if(key&(LEFT_FLAG|RIGHT_FLAG)) {
-            int d=(key&LEFT_FLAG)?-1:1;
-            if(selected==1)cycle_game_profile(id,d);
-            if(selected==5) {
-                seconds=(seconds+d+13)%12-1;
-                if(!launch_settings_save(&prefs,host_key(),id,seconds,pref>=0?prefs.items[pref].desktop:0))
-                    message(ICON_ERROR,"Settings not saved",launch_settings_problem(&prefs));
-            }
-        }
-        if(key&A_FLAG) {
-#ifdef _XBOX
-            if(selected==6){aurora_game_menu(id,name,NULL);continue;}
-#endif
-            if(!selected)return (ui_location_restore(location),true);
-            if(selected==5){launch_settings_menu(id);continue;}
-            if(selected==1){game_profile_menu(id);if(navigation_pending>=0)return (ui_location_restore(location),false);}
-            if(selected==2) {
-                if(library_favorite_toggle(&favorites,host_key(),id)) {
-                    char text[4096];size_t len=library_favorites_encode(&favorites,text,sizeof(text));
-                    if(!len||!storage_write("favorites.tsv",text,len))message(ICON_INFO,"Favorite kept for this run","Couldn't save favorites.");
-                } else message(ICON_INFO,"Favorites full","Remove a favorite first (limit 32).");
-            }
-            if(selected==3) {
-                const struct session_record *last=NULL;
-                for(int i=0;i<session_history.count;i++)if(session_history.records[i].app_id==id &&
-                    !strcmp(session_history.records[i].host,host_key())){last=session_history.records+i;break;}
-                if(last)session_details(last);
-                else message(ICON_INFO,"No sessions for this app","Play this app with Session history enabled to see its measured performance.");
-            }
-            if(selected==4) {
-                if(server.current_game!=id) {message(ICON_INFO,"App is not running","This app has no active session on the PC.");continue;}
-                bool ok=false;run_busy("Stopping app",name,quit_task,&ok);
-                if(ok){server.current_game=0;refresh_server();}
-                else message(ICON_ERROR,"Couldn't stop app",gs_error());
-            }
-        }
-    }
-}
 
-static bool app_details(int index) {return app_details_for(apps[index].id,apps[index].name,index);}
-
-static void library_context(int *filter)
-{
-    int location=ui_location_enter("Menu");
-    static const char *names[]={"Recent","Favorites","All Apps","Desktop"};
-    int sel=0;
-    for(;;) {
-        struct ui_setting rows[]={{"View",names[*filter],"A cycles the library filter."},
-            {"Host actions","Open","Refresh, pair, quit or unpair the current host."},
-            {"Search library",library_query[0]?library_query:"All Apps","Edit the search text with the controller. Empty text shows all games."},
-            {"Clear search","Reset","Keep the current library filter and clear the search."}};
-        ui_draw_settings_page("Library menu",rows,4,sel);ui_present();
-        int key=wait_button();if((key&B_FLAG)||tab_key(key,UI_LIBRARY)){ui_location_restore(location);return;}
-        if(key&(UP_FLAG|DOWN_FLAG))sel=(sel+((key&UP_FLAG)?3:1))%4;
-        if(!sel && (key&(LEFT_FLAG|RIGHT_FLAG)))*filter=(*filter+((key&LEFT_FLAG)?3:1))%4;
-        if(key&A_FLAG) {if(!sel)*filter=(*filter+1)%4;else if(sel==1)host_options_menu();else if(sel==2){char query[64];snprintf(query,sizeof(query),"%s",library_query[0]?library_query:" ");if(edit_search_query(query)){if(!strcmp(query," "))query[0]=0;strcpy(library_query,query);}}else library_query[0]=0;}
-    }
-}
-static void app_menu(void)
-{
-    int count=-1,sel=0,seen_version=-1,cols=ui_apps_columns(),filter=2,map[MAX_APPS],restore_id=0;
-    int wall_focus=-1;uint32_t wall_focus_ms=plat_now_ms();
-    char title[96];snprintf(title,sizeof(title),ui_translate("Loading apps from %s"),host_display_name());
-    art_host_online=server_ok && server.paired;
-    if(app_list_cache_valid(&app_cache,host_key(),plat_now_ms()))count=app_count;
-#ifdef _XBOX
-    else if((count=app_catalog_load(host_key(),apps,MAX_APPS))>=0){
-        app_count=count;app_list_cache_store(&app_cache,host_key(),plat_now_ms());art_sync_views();
-    }
-#endif
-    else {artwork_refresh_apps(title,&count);}
-    if(count<0) {if(!task_was_cancelled)message(ICON_ERROR,gs_error_kind()==GS_ERROR_PERMISSION?"Permission required":"Couldn't load the app list",gs_error());return;}
-    app_count=count;for(int i=0;i<app_count;i++)if(apps[i].id==server.current_game)sel=i;
-    art_pause(false);art_loader_start();
-    for(;;) {
-        if(seen_version<0){
-            count=library_map(filter,map);
-            if(restore_id){for(int i=0;i<count;i++)if(apps[map[i]].id==restore_id){sel=i;break;}restore_id=0;}
-            if(sel>=count)sel=count?count-1:0;
-        }
-        if(art_worker)art_update(map,count,sel,cols);
-        uint32_t now=plat_now_ms();bool backdrop_changed=false;
-        if(cfg.ui_background==4 && count>0) {
-            int index=map[sel];
-            if(wall_focus!=apps[index].id){wall_focus=apps[index].id;wall_focus_ms=now;ui_home_cancel_prepare();}
-            if(now-wall_focus_ms>=220) {
-                struct ui_app focused;memset(&focused,0,sizeof(focused));
-                focused.name=apps[index].name;focused.art=app_art[index];focused.generation=art_generation[index];
-                backdrop_changed=ui_home_prepare_cover(home_key(),&focused,now);
-            }
-            if(ui_home_tick(now))backdrop_changed=true;
-        }
-        bool rail_moving=ui_library_tick(now);
-        if(seen_version!=art_version || rail_moving || backdrop_changed) {seen_version=art_version;draw_apps(sel,filter,map,count);}
-        int key=input_menu_pressed();if(!key) {if(ui_focus_tick(plat_now_ms()))ui_present();plat_sleep_ms(16);continue;}
-        if(key&B_FLAG)break;
-        if(tab_key(key,UI_LIBRARY))break;
-        if(key&PLAY_FLAG) {if(count)restore_id=apps[map[sel]].id;library_context(&filter);
-            if(navigation_pending>=0)break;
-            art_pause(false);art_loader_start();seen_version=-1;continue;}
-        if(key&Y_FLAG) {
-            if(count)restore_id=apps[map[sel]].id;
-            if(!server_ok)refresh_server();
-            if(!server_ok || !server.paired){message(ICON_ERROR,"PC unavailable","Cached games and covers remain available offline.");continue;}
-            art_host_online=true;int refreshed=-1;artwork_refresh_apps(title,&refreshed);
-            if(refreshed<0){if(!task_was_cancelled)message(ICON_ERROR,gs_error_kind()==GS_ERROR_PERMISSION?"Permission required":"Couldn't refresh apps",gs_error());continue;}
-            count=refreshed;
-            app_count=count;art_pause(false);art_loader_start();seen_version=-1;continue;
-        }
-        if(count) {
-            if((key&LEFT_FLAG) && sel>0)sel--;if((key&RIGHT_FLAG) && sel<count-1)sel++;
-            if(key&UP_FLAG){sel-=5;if(sel<0)sel=0;}
-            if(key&DOWN_FLAG){sel+=5;if(sel>=count)sel=count-1;}
-            int index=map[sel];
-            bool play=(key&A_FLAG)!=0;
-            if(key&X_FLAG) {
-                play=app_details(index);
-                if(!play && navigation_pending<0) {
-                    art_pause(false);art_loader_start();
-                }
-            }
-            if(navigation_pending>=0)break;
-            if(play) {
-                stream(apps[index].id,apps[index].name);
-                if(stream_return_home)break;refresh_server();
-            }
-        }
-        seen_version=-1;
-    }
-    art_pause(false);
-}
 
 /* ------------------------------------------------------------ main menu */
 
@@ -3641,13 +3255,6 @@ static void *unpair_task(void *arg)
     return NULL;
 }
 
-static void set_item(struct ui_menu_item *it, const char *title, const char *subtitle, int icon, bool enabled)
-{
-    it->title = title;
-    it->subtitle = subtitle;
-    it->icon = icon;
-    it->enabled = enabled;
-}
 
 static void ui_memory_menu(void)
 {
@@ -3903,52 +3510,6 @@ static void manage_host(void)
         if(selected<=2){save_hosts();if(host_cache_save_failed)message(ICON_ERROR,"Host settings","Could not save hosts.tsv. Previous file is recoverable from backup.");}
     }
 }
-static bool apply_game_profile(int id,const struct user_profiles *profiles,int selected)
-{
-    char token[80]="";
-    if(selected>0 && selected<CONFIG_PROFILE_COUNT)snprintf(token,sizeof(token),"factory:%d",selected);
-    if(selected>=CONFIG_PROFILE_COUNT)snprintf(token,sizeof(token),"user:%s",profiles->items[selected-CONFIG_PROFILE_COUNT].name);
-    struct game_bindings next=game_bindings;char text[8192];
-    if(!binding_set(&next,host_key(),id,token))return false;
-    size_t n=bindings_encode(&next,text,sizeof(text));
-    if(!n || !storage_write("game-bindings.tsv",text,n))return false;
-    game_bindings=next;return true;
-}
-static void cycle_game_profile(int id,int direction)
-{
-    struct user_profiles profiles;memset(&profiles,0,sizeof(profiles));config_profiles_load(&profiles);
-    if(profiles.read_only || profile_links_pending())return;
-    int selected=0,index=binding_find(&game_bindings,host_key(),id);
-    if(index>=0){const char *token=game_bindings.items[index].profile;
-        if(!strncmp(token,"factory:",8))selected=atoi(token+8);
-        else if(!strncmp(token,"user:",5))for(int i=0;i<profiles.count;i++)if(!strcmp(token+5,profiles.items[i].name))selected=CONFIG_PROFILE_COUNT+i;
-    }
-    selected=(selected+direction+CONFIG_PROFILE_COUNT+profiles.count)%(CONFIG_PROFILE_COUNT+profiles.count);
-    if(!apply_game_profile(id,&profiles,selected))message(ICON_ERROR,"Game profile not saved","Check available storage. The previous file was preserved.");
-}
-static void game_profile_menu(int id)
-{
-    struct user_profiles profiles;memset(&profiles,0,sizeof(profiles));config_profiles_load(&profiles);
-    int selected=0,index=binding_find(&game_bindings,host_key(),id);
-    if(index>=0){const char *token=game_bindings.items[index].profile;
-        if(!strncmp(token,"factory:",8))selected=atoi(token+8);
-        else if(!strncmp(token,"user:",5))for(int i=0;i<profiles.count;i++)if(!strcmp(token+5,profiles.items[i].name))selected=CONFIG_PROFILE_COUNT+i;
-    }
-    for(;;) {
-        struct ui_setting rows[CONFIG_PROFILE_COUNT+CONFIG_USER_PROFILE_MAX];
-        rows[0].label="Use current settings";rows[0].value="Inherit";rows[0].help="Remove the automatic profile for this game.";
-        for(int i=1;i<CONFIG_PROFILE_COUNT;i++){rows[i].label=ui_translate(config_preset_name(i));rows[i].value="";rows[i].help="Apply this factory profile when launching this game.";}
-        for(int i=0;i<profiles.count;i++){rows[CONFIG_PROFILE_COUNT+i].label=profiles.items[i].name;rows[CONFIG_PROFILE_COUNT+i].value="";rows[CONFIG_PROFILE_COUNT+i].help="Apply this named profile when launching this game. Bindings follow renames and are removed on deletion.";}
-        int count=CONFIG_PROFILE_COUNT+profiles.count;
-        int kinds[CONFIG_PROFILE_COUNT+CONFIG_USER_PROFILE_MAX];for(int i=0;i<count;i++)kinds[i]=UI_OPTION_ACTION;
-        ui_draw_settings_options("Game stream profile",rows,kinds,count,selected);ui_present();int key=wait_button();
-        if(key&B_FLAG)return;if(key&UP_FLAG)selected=(selected+count-1)%count;if(key&DOWN_FLAG)selected=(selected+1)%count;
-        if(key&A_FLAG) {
-            if(!apply_game_profile(id,&profiles,selected)){message(ICON_ERROR,"Game profile not saved","Check available storage. The previous file was preserved.");continue;}
-            message(ICON_CHECK,"Game profile saved","Applies when this game is launched. Global stream settings are preserved.");return;
-        }
-    }
-}
 static void host_options_menu(void)
 {
     int location=ui_location_enter("Host actions");
@@ -4058,281 +3619,164 @@ static bool recover_host_ui(void)
     }
     return server_ok;
 }
-static void home_connect(bool open_library)
+static void art_update(const int *map,int count,int selected,int columns);
+enum { HP_REFRESH=1,HP_WAKE,HP_STOP,HP_PAIR,HP_UNPAIR,HP_DETAILS,HP_SETTINGS };
+/* Host options (Y on the PC's page): refresh, pair, wake, stop, unpair, details, host settings.
+ * Returns false when the PC was removed. */
+static bool host_options(bool *reload)
 {
-    if(!cfg.host[0]) {message(ICON_INFO,"Choose a host","Press Y to choose or add a host.");return;}
-#ifdef _XBOX
-    if(open_library && !server_ok) {
-        int saved=app_catalog_load(host_key(),apps,MAX_APPS);
-        if(saved>0){app_count=saved;app_list_cache_store(&app_cache,host_key(),plat_now_ms());
-            art_sync_views();app_menu();return;}
-    }
-#endif
-    if(!server_ok){int i=selected_host_index();if(i>=0 && hosts.hosts[i].auto_wake && !wake_host())return;refresh_server();}
-    if(!server_ok && !recover_host_ui())return;
-    if(server_ok && !server.paired) {do_pair();if(task_was_cancelled)return;refresh_server();}
-    if(server_ok && server.paired) {
-        if(server.current_game && !open_library)stream(server.current_game,app_name(server.current_game)?app_name(server.current_game):"Running app");
-        else app_menu();
-    }
-}
-static void hosts_menu(int page)
-{
-    int location=ui_location_enter("Hosts");
-    int sel=0;bool dirty=true;
-    next_discovery=0;discovery_round=0;next_socket_retry=0;
-    for(int i=0;i<32;i++)attempts[i].used=false;
+    struct ui_setting rows[8];int act[8],kinds[8],sel=0;
     for(;;) {
-        if(navigation_pending>=0){ui_location_restore(location);return;}
-        if(discovery_tick())dirty=true;
-        if(sel>hosts.count+1)sel=hosts.count+1;
-        if(dirty) {
-            struct ui_setting rows[HOST_CACHE_MAX+2];char names[HOST_CACHE_MAX][96];
-            for(int i=0;i<hosts.count;i++) {
-                const struct cached_host *h=hosts.hosts+i;
-                snprintf(names[i],sizeof(names[i]),"%s%s",i==selected_host_index()?"*  ":"",h->alias[0]?h->alias:h->name[0]?h->name:h->ip);
-                rows[i].label=names[i];rows[i].value=h->online?(h->paired?"Online / Paired":"Online / Unpaired"):"Offline";
-                rows[i].help=h->ip;
+        if(navigation_pending>=0)return true;
+        bool ready=server_ok && server.paired;int n=0;
+#define HO_ROW(code,l,v,h) do{rows[n].label=l;rows[n].value=v;rows[n].help=h;kinds[n]=UI_OPTION_ACTION;act[n++]=code;}while(0)
+        HO_ROW(HP_REFRESH,"Refresh",server_ok?"Online":"Offline",cfg.host);
+        if(ready && server.current_game)HO_ROW(HP_STOP,"Stop app","Stop on PC","Stops the running app on this PC.");
+        if(server_ok && !server.paired)HO_ROW(HP_PAIR,"Pair with host","Pair","Enter the PIN in Vibepollo or Sunshine.");
+        HO_ROW(HP_WAKE,"Wake PC","Send packet","Needs Wake-on-LAN on the PC. Set the MAC in Host settings.");
+        if(ready)HO_ROW(HP_UNPAIR,"Unpair","Remove pairing","Forget this console on this host.");
+        HO_ROW(HP_DETAILS,"Details","Open","Name, software, address, pairing and capabilities.");
+        HO_ROW(HP_SETTINGS,"Host settings","Open","Nickname, default host, automatic wake, MAC and removal.");
+#undef HO_ROW
+        kinds[n-2]=kinds[n-1]=UI_OPTION_OPEN;
+        if(sel>=n)sel=n-1;
+        ui_draw_settings_options("Host options",rows,kinds,n,sel);ui_present();
+        int key=wait_button();
+        if(navigation_pending>=0 || (key&B_FLAG))return true;
+        if(key&UP_FLAG)sel=(sel+n-1)%n;
+        if(key&DOWN_FLAG)sel=(sel+1)%n;
+        if(!(key&A_FLAG))continue;
+        int a=act[sel];
+        if(a==HP_REFRESH){app_cache.valid=false;*reload=true;return true;}
+        else if(a==HP_WAKE){if(wake_host()){*reload=true;return true;}}
+        else if(a==HP_PAIR){do_pair();*reload=true;return true;}
+        else if(a==HP_DETAILS)host_details();
+        else if(a==HP_SETTINGS){manage_host();if(!cfg.host[0])return false;}
+        else {
+            if(a==HP_UNPAIR && !confirm_action("Unpair this console?","This PC will ask for a new PIN the next time.","Unpair"))continue;
+            bool ok=false;
+            run_busy(a==HP_STOP?"Stopping app":"Unpairing",NULL,a==HP_STOP?quit_task:unpair_task,&ok);
+            if(!ok)message(ICON_ERROR,"Host request failed",gs_error());
+            app_cache.valid=false;*reload=true;return true;
+        }
+    }
+}
+static void draw_host_apps(const char *title,int sel,int count)
+{
+    struct ui_app views[MAX_APPS];
+    for(int i=0;i<count;i++) {
+        views[i].name=apps[i].name;views[i].art=app_art[i];views[i].generation=art_generation[i];
+        views[i].running=server.current_game==apps[i].id;views[i].favorite=false;
+    }
+    ui_draw_host_apps(title,views,count,sel);ui_focus_tick(plat_now_ms());ui_present();
+}
+/* One PC: its apps as tiles (A starts one), Stream Settings under them, Y for the host options. */
+static void host_page(void)
+{
+    int location=ui_location_enter(host_display_name()),sel=0,seen=-1,map[MAX_APPS];
+    bool load=true,dirty=true,art_on=false;
+    for(;;) {
+        settings_navigation_page=UI_HOME;ui_set_settings_context(UI_HOME,SETTINGS_PCS);
+        if(navigation_pending>=0)break;
+        if(load) {
+            load=false;dirty=true;
+            bool go=true;
+            if(!server_ok){int i=selected_host_index();if(i>=0 && hosts.hosts[i].auto_wake)go=wake_host();}
+            if(go)refresh_server();
+            if(server_ok && !server.paired){do_pair();if(task_was_cancelled)break;refresh_server();}
+            if(server_ok && server.paired && !app_list_cache_valid(&app_cache,host_key(),plat_now_ms())) {
+                int count=-1;artwork_refresh_apps("Loading apps",&count);
+                if(count>=0)app_count=count;
+                else if(!task_was_cancelled)message(ICON_ERROR,gs_error_kind()==GS_ERROR_PERMISSION?"Permission required":"Couldn't load the app list",gs_error());
             }
-            rows[hosts.count].label="+ Add host manually";rows[hosts.count].value="IPv4";rows[hosts.count].help="Connect using a known IP address";
-            rows[hosts.count+1].label="Host actions";rows[hosts.count+1].value="Open";rows[hosts.count+1].help="Refresh, pair, quit or unpair the active PC";
-            ui_draw_hosts(rows,hosts.count+2,sel,page,cfg.mdns_discovery);ui_present();dirty=false;
+            art_host_online=server_ok && server.paired;
+            if(art_host_online && !art_on){art_pause(false);art_loader_start();art_on=true;}
         }
+        int count=server_ok && server.paired?app_count:0;
+        for(int i=0;i<count;i++)map[i]=i;
+        if(sel>count)sel=count;
+        if(art_worker && count)art_update(map,count,sel<count?sel:count-1,5);
+        bool moving=ui_library_tick(plat_now_ms());
+        if(dirty || moving || seen!=art_version){seen=art_version;dirty=false;draw_host_apps(host_display_name(),sel,count);}
         int key=input_menu_pressed();
-        if(!key){plat_sleep_ms(16);continue;}
-        if((key&B_FLAG)||tab_key(key,UI_PAGE_COUNT)){ui_location_restore(location);return;}
-        if(key&UP_FLAG)sel=sel>0?sel-1:0;
-        if(key&DOWN_FLAG)sel=sel<hosts.count+1?sel+1:sel;
-        if(key&Y_FLAG) {
-            next_discovery=0;discovery_round=0;next_socket_retry=0;
-            for(int i=0;i<32;i++)attempts[i].used=false;
-        }
+        if(!key){if(ui_focus_tick(plat_now_ms()))ui_present();plat_sleep_ms(16);continue;}
         dirty=true;
-        if(!(key&(A_FLAG|X_FLAG)))continue;
-        discovery_pause();
-        if(sel<hosts.count) {
-            const char *ip=hosts.hosts[sel].ip;
-            if(strcmp(cfg.host,ip) || strcmp(cfg.host_uuid,hosts.hosts[sel].uuid)){snprintf(cfg.host,sizeof(cfg.host),"%s",ip);snprintf(cfg.host_uuid,sizeof(cfg.host_uuid),"%s",hosts.hosts[sel].uuid);config_save(&cfg);clear_apps();server_ok=false;}
-            if(key&X_FLAG){manage_host();dirty=true;continue;}
+        if(tab_key(key,UI_HOME) || (key&B_FLAG))break;
+        if(key&Y_FLAG){
+            bool remaining=host_options(&load);
+            if(!remaining)break;
+            continue;
+        }
+        if((key&LEFT_FLAG) && sel>0 && sel<count)sel--;
+        if((key&RIGHT_FLAG) && sel<count-1)sel++;
+        if((key&DOWN_FLAG) && sel<count)sel=count;
+        if((key&UP_FLAG) && sel==count && count>0)sel=count-1;
+        if(!(key&A_FLAG))continue;
+        if(sel<count) {
+            char name[64];snprintf(name,sizeof(name),"%s",apps[sel].name);
+            stream(apps[sel].id,name);
+            if(stream_return_home)break;
             refresh_server();
-            {ui_location_restore(location);return;} /* A selects a PC; Home's A connects/plays directly. */
-        }
-        if(sel==hosts.count) {
-            char ip[64];snprintf(ip,sizeof(ip),"%s",cfg.host);
-            if(edit_ip(ip,sizeof(ip))) {snprintf(cfg.host,sizeof(cfg.host),"%s",ip);cfg.host_uuid[0]=0;config_save(&cfg);clear_apps();refresh_server();{ui_location_restore(location);return;}}
-        } else host_options_menu();
+        } else {settings_initial_group=SETTINGS_STREAM;settings_menu();}
     }
-}
-/* Cold network operation: only on host change, newly online host or return
- * from a session. Home never validates a game against another host's library. */
-static void home_sync_apps(void)
-{
-    discovery_pause();
-    refresh_server();
-    if(server_ok && server.paired) {
-        int count=-1;artwork_refresh_apps("Loading apps",&count);
-        if(count>=0)app_count=count;
-    }
-}
-/* Schedule only the small set actually shown on Home, through the same worker. */
-static void art_home_update(int selected,int resume_id,const int *recent_ids,int count)
-{
     art_pause(false);
-    if(!server_ok || !server.paired || !app_count)return;
-    static int map[9],previous[9],n,version=-1,library_count;
-    static char host[96];int ids[9]={0},focus=0;
-    ids[0]=resume_id;for(int i=0;i<count && i<8;i++)ids[i+1]=recent_ids[i];
-    if(version!=art_version || library_count!=app_count || strcmp(host,host_key()) || memcmp(ids,previous,sizeof(ids))) {
-        n=0;version=art_version;library_count=app_count;memcpy(previous,ids,sizeof(ids));snprintf(host,sizeof(host),"%s",host_key());
-        for(int i=0;i<9;i++)if(ids[i]>0) {
-            bool duplicate=false;for(int j=0;j<n;j++)if(apps[map[j]].id==ids[i])duplicate=true;
-            if(duplicate)continue;
-            for(int j=0;j<app_count;j++)if(apps[j].id==ids[i]){map[n++]=j;break;}
-        }
-    }
-    for(int i=0;i<n;i++)if(apps[map[i]].id==selected)focus=i;
-    if(n){art_loader_start();art_update(map,n,focus,n);}
+    ui_location_restore(location);
+    settings_navigation_page=-1;ui_set_settings_context(-1,-1);
 }
-static void home_search(void)
-{
-    char query[64];snprintf(query,sizeof(query),"%s",library_query[0]?library_query:" ");
-    if(edit_search_query(query)){
-        if(!strcmp(query," "))query[0]=0;
-        snprintf(library_query,sizeof(library_query),"%s",query);
-        home_connect(true);
-    }
-}
+/* Home: the list of computers. A opens one PC's page. */
 static void main_menu(void)
 {
-    enum { DASH_NAV=4,DASH_RECENT=5,MAX_RECENT=8,MAX_ITEMS=DASH_RECENT+MAX_RECENT+4 };
-    int sel=0,n=0,recent_count=0,shortcuts=DASH_NAV;
-    int recent_ids[MAX_RECENT],recent_indices[MAX_RECENT];
-    struct ui_app recent[MAX_RECENT],resume,featured;
-    int resume_id=0,resume_index=-1,featured_id=0,featured_index=-1;
-    char library_host[64]="";bool had_server=false;
-    struct ui_menu_item items[MAX_ITEMS];
-    bool dirty=true,focus_seeded=false;int seen_art=-1;uint32_t focus_changed_ms=plat_now_ms();
+    int sel=0;bool dirty=true;
 #ifdef _XBOX
     int last_pads=-1;time_t last_minute=-1;uint32_t status_checked=0;
 #endif
+    next_discovery=0;discovery_round=0;next_socket_retry=0;
+    for(int i=0;i<32;i++)attempts[i].used=false;
     for(;;) {
         if(app_exit_pending)return;
-        art_drain();
-        if(!strcmp(library_host,cfg.host))art_home_update(sel>=DASH_RECENT && sel<DASH_RECENT+recent_count?recent_ids[sel-DASH_RECENT]:featured_id,resume_id,recent_ids,recent_count);
-        if(seen_art!=art_version)dirty=true;
         if(navigation_pending>=0) {
             int page=navigation_pending;navigation_pending=-1;discovery_pause();
-            if(page==UI_LIBRARY)home_connect(true);
-            else if(page==UI_STREAM) {settings_initial_group=SETTINGS_STREAM;settings_menu();}
-            else if(page==UI_SETTINGS)settings_menu();
-            else if(page==UI_PAGE_COUNT)hosts_menu(UI_HOME);
+            if(page==UI_SETTINGS)settings_menu();
             dirty=true;next_discovery=0;
-            if(navigation_pending>=0)continue;
         }
+        if(stream_return_home){plat_shutdown_stage("Returned to Moonlight home screen\n");stream_return_home=false;dirty=true;}
         if(discovery_tick())dirty=true;
 #ifdef _XBOX
         if(plat_now_ms()-status_checked>=1000){status_checked=plat_now_ms();
             int pads=input_connected_count();time_t minute=time(NULL)/60;
             if(pads!=last_pads || minute!=last_minute){last_pads=pads;last_minute=minute;dirty=true;}}
 #endif
-        if(ui_home_tick(plat_now_ms()))dirty=true;
+        if(sel>hosts.count)sel=hosts.count;
         if(dirty) {
-            int selected_shortcut=sel>=shortcuts?sel-shortcuts:-1;
-            int selected_recent=sel>=DASH_RECENT && sel<DASH_RECENT+recent_count?recent_ids[sel-DASH_RECENT]:0;
-            if(cfg.host[0] && (strcmp(library_host,cfg.host) || stream_return_home || (server_ok && !had_server))) {
-                home_sync_apps();snprintf(library_host,sizeof(library_host),"%s",cfg.host);
+            struct ui_setting rows[HOST_CACHE_MAX+1];char names[HOST_CACHE_MAX][96];
+            for(int i=0;i<hosts.count;i++) {
+                const struct cached_host *h=hosts.hosts+i;
+                snprintf(names[i],sizeof(names[i]),"%s",h->alias[0]?h->alias:h->name[0]?h->name:h->ip);
+                rows[i].label=names[i];rows[i].value=h->online?(h->paired?"Online / Paired":"Online / Unpaired"):"Offline";
+                rows[i].help=h->ip;
             }
-            had_server=server_ok;
-            recent_count=0;
-            int art_w,art_h;ui_art_size(&art_w,&art_h);
-            if(!home_art.loaded) {
-                uint64_t read_start=perf_enabled()?perf_clock():0;
-                home_art_load(&home_art,art_w,art_h);
-                if(read_start)perf_record(PERF_HOME_READ,perf_clock()-read_start);
-            }
-            int library_ids[MAX_APPS];for(int i=0;i<app_count;i++)library_ids[i]=apps[i].id;
-            struct history_home_targets targets=history_home_select(&session_history,host_key(),library_ids,app_count,server_ok?server.current_game:0);
-            resume_index=targets.resume;resume_id=resume_index>=0?apps[resume_index].id:0;
-            memset(&resume,0,sizeof(resume));
-            if(resume_index>=0) {
-                resume.name=apps[resume_index].name;resume.art=app_art[resume_index];resume.generation=art_generation[resume_index];
-                resume.running=server_ok && server.current_game==resume_id;
-            }
-            for(int i=0;i<targets.count;i++) {
-                int index=targets.recent[i],id=apps[index].id;
-                recent_ids[recent_count]=id;recent_indices[recent_count]=index;
-                struct ui_app *a=recent+recent_count++;
-                a->name=apps[index].name;a->art=app_art[index];a->generation=art_generation[index];
-                a->running=server_ok && server.current_game==id;a->favorite=library_favorite_has(&favorites,host_key(),id);
-            }
-            /* Pin all current keys before replacing any thumbnail payload. */
-            for(int i=0;i<HOME_ART_LIMIT;i++)home_art.entries[i].pinned=false;
-            if(resume_id) {
-                int slot=home_art_slot(&home_art,home_key(),resume_id);
-                if(slot>=0)home_art.entries[slot].pinned=true;
-            }
-            for(int i=0;i<recent_count;i++) {
-                int slot=home_art_slot(&home_art,home_key(),recent_ids[i]);
-                if(slot>=0)home_art.entries[slot].pinned=true;
-            }
-            for(int i=0;i<recent_count;i++)if(!recent[i].art)
-                recent[i].art=home_art_get(&home_art,home_key(),recent_ids[i],&recent[i].generation);
-            if(resume_id) {
-                if(!resume.art)resume.art=home_art_get(&home_art,home_key(),resume_id,&resume.generation);
-            }
-            memset(&featured,0,sizeof(featured));featured_id=0;featured_index=-1;
-            if(server_ok && server.paired && server.current_game) {
-                featured_id=server.current_game;featured_index=resume_index;
-                if(resume_index>=0)featured=resume;
-                else {featured.name=app_name(featured_id);if(!featured.name)featured.name=ui_translate("Running app");featured.running=true;}
-            } else if(recent_count) {
-                featured_id=recent_ids[0];featured_index=recent_indices[0];featured=recent[0];
-            }
-            static const char *navigation[]={"Home","Library","Computers","Settings"};
-            for(int i=0;i<DASH_NAV;i++)set_item(items+i,navigation[i],NULL,ICON_INFO,true);
-            set_item(items+DASH_NAV,featured_id && featured.running?"Continue stream":"Start playing",
-                featured_id?featured.name:NULL,ICON_PLAY,true);
-            for(int i=0;i<recent_count;i++)set_item(items+DASH_RECENT+i,recent[i].name,"Recent app",ICON_PLAY,true);
-            shortcuts=DASH_RECENT+recent_count;
-            if(!focus_seeded && featured_id){sel=DASH_NAV;focus_seeded=true;focus_changed_ms=plat_now_ms();}
-            if(selected_shortcut>=0)sel=shortcuts+selected_shortcut;
-            else if(selected_recent) {sel=DASH_RECENT;for(int i=0;i<recent_count;i++)if(recent_ids[i]==selected_recent)sel=DASH_RECENT+i;}
-            struct ui_host h=host_view();
-            set_item(items+shortcuts,"My Library",NULL,ICON_PLAY,true);
-            set_item(items+shortcuts+1,"Stream Settings",NULL,ICON_MONITOR,true);
-            if(session_history.count)set_item(items+shortcuts+2,"Recent Sessions",NULL,ICON_INFO,true);
-            else if(server_ok && server.paired && server.current_game)
-                set_item(items+shortcuts+2,"My Computers",NULL,ICON_MONITOR,true);
-            else set_item(items+shortcuts+2,"Connect to PC",NULL,ICON_LINK,true);
-            if(server_ok && server.paired && server.current_game) {
-                set_item(items+shortcuts+3,"Stop app",h.running_app,ICON_STOP,true);
-            } else {
-                set_item(items+shortcuts+3,"My Computers",NULL,ICON_MONITOR,true);
-            }
-            n=shortcuts+4;
-            if(sel>=n)sel=n-1;
-            int selected_host=selected_host_index();if(selected_host>=0 && (hosts.hosts[selected_host].alias[0] || !h.name || !h.name[0]))h.name=hosts.hosts[selected_host].alias[0]?hosts.hosts[selected_host].alias:hosts.hosts[selected_host].name;
-            char mode[100];snprintf(mode,sizeof(mode),"%dp%d  \xE2\x80\xA2  %d Mbps",cfg.height,cfg.fps,cfg.bitrate_kbps/1000);
-            struct ui_dashboard dashboard={featured_id?game_profile_label(featured_id):selected_profile_name(),mode,
-                recent,recent_count,resume_id?&resume:NULL,resume_id};
-            dashboard.featured=featured_id?&featured:NULL;dashboard.featured_id=featured_id;
-            ui_draw_dashboard(&h,items,n,sel,plat_console_ip(),&dashboard);ui_focus_tick(plat_now_ms());ui_present();dirty=false;seen_art=art_version;
-            if(stream_return_home) {plat_shutdown_stage("Returned to Moonlight home screen\n");stream_return_home=false;}
-        }
-        if(cfg.ui_background==4 && plat_now_ms()-focus_changed_ms>=220) {
-            const struct ui_app *wall_app=sel>=DASH_RECENT && sel<DASH_RECENT+recent_count?
-                recent+sel-DASH_RECENT:sel==DASH_NAV && featured_id?&featured:NULL;
-            if(wall_app && ui_home_prepare_cover(home_key(),wall_app,plat_now_ms()))dirty=true;
-            if(!wall_app)ui_home_cancel_prepare();
+            rows[hosts.count].label="+ Add host manually";rows[hosts.count].value="IPv4";rows[hosts.count].help="Connect using a known IP address";
+            ui_draw_hosts(rows,hosts.count+1,sel,cfg.mdns_discovery);ui_present();dirty=false;
         }
         int key=input_menu_pressed();
-        if(!key) {if(ui_focus_tick(plat_now_ms()))ui_present();plat_sleep_ms(16);continue;}
-        focus_seeded=true;
+        if(!key){plat_sleep_ms(16);continue;}
         dirty=true;
         if(tab_key(key,UI_HOME))continue;
-        int previous_sel=sel;
-        if(key&UP_FLAG)sel=ui_dashboard_move_tiles(sel,0,-1,n,recent_count);
-        if(key&DOWN_FLAG)sel=ui_dashboard_move_tiles(sel,0,1,n,recent_count);
-        if(key&LEFT_FLAG)sel=ui_dashboard_move_tiles(sel,-1,0,n,recent_count);
-        if(key&RIGHT_FLAG)sel=ui_dashboard_move_tiles(sel,1,0,n,recent_count);
-        if(sel!=previous_sel){focus_changed_ms=plat_now_ms();ui_home_cancel_prepare();}
-        if(key&B_FLAG){sel=0;continue;}
-        if(key&Y_FLAG) {home_search();continue;}
-        if(!(key&(A_FLAG|X_FLAG|PLAY_FLAG)))continue;
-        /* stream_once owns discovery drain and all launch preflight. */
-        if(key&PLAY_FLAG){host_options_menu();continue;}
-        bool play=(key&A_FLAG)!=0;
-        if(sel<DASH_NAV) {
-            if(!play)continue;
-            if(sel==1)navigation_pending=UI_LIBRARY;
-            else if(sel==2)hosts_menu(UI_HOME);
-            else if(sel==3)navigation_pending=UI_SETTINGS;
-        } else if(sel==DASH_NAV) {
-            if(!featured_id){if(play)home_connect(true);continue;}
-            char name[64];snprintf(name,sizeof(name),"%s",featured.name);
-            if(key&X_FLAG)play=app_details_for(featured_id,name,featured_index);
-            if(play)stream(featured_id,name);
-        } else if(sel<shortcuts) {
-            int i=sel-DASH_RECENT;
-            int id=recent_ids[i],index=recent_indices[i];
-            char name[64];snprintf(name,sizeof(name),"%s",recent[i].name);
-            if(key&X_FLAG)play=app_details_for(id,name,index);
-            if(play)stream(id,name);
-        } else if(!play)continue;
-        else if(sel==shortcuts)navigation_pending=UI_LIBRARY;
-        else if(sel==shortcuts+1)navigation_pending=UI_STREAM;
-        else if(sel==shortcuts+2) {
-            if(session_history.count)history_menu();
-            else if(server_ok && server.paired && server.current_game)hosts_menu(UI_HOME);
-            else home_connect(false);
+        if(key&UP_FLAG)sel=sel>0?sel-1:0;
+        if(key&DOWN_FLAG)sel=sel<hosts.count?sel+1:sel;
+        if(key&Y_FLAG) {
+            next_discovery=0;discovery_round=0;next_socket_retry=0;
+            for(int i=0;i<32;i++)attempts[i].used=false;
         }
-        else if(sel==shortcuts+3) {
-            if(server_ok && server.paired && server.current_game) {
-                bool ok=false;
-                run_busy("Stopping app",app_name(server.current_game),quit_task,&ok);
-                if(ok){server.current_game=0;refresh_server();}
-                else message(ICON_ERROR,"Couldn't stop app",gs_error());
-            } else hosts_menu(UI_HOME);
+        if(!(key&A_FLAG))continue;
+        discovery_pause();
+        if(sel<hosts.count) {
+            const char *ip=hosts.hosts[sel].ip;
+            if(strcmp(cfg.host,ip) || strcmp(cfg.host_uuid,hosts.hosts[sel].uuid)){snprintf(cfg.host,sizeof(cfg.host),"%s",ip);snprintf(cfg.host_uuid,sizeof(cfg.host_uuid),"%s",hosts.hosts[sel].uuid);config_save(&cfg);clear_apps();server_ok=false;}
+            host_page();
+        } else {
+            char ip[64];snprintf(ip,sizeof(ip),"%s",cfg.host);
+            if(edit_ip(ip,sizeof(ip))){snprintf(cfg.host,sizeof(cfg.host),"%s",ip);cfg.host_uuid[0]=0;config_save(&cfg);clear_apps();host_page();}
         }
         if(host_cache_save_failed)message(ICON_INFO,"Host kept for this session","Could not save hosts.tsv. Check storage permissions.");
         next_discovery=0;

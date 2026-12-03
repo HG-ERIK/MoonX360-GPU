@@ -61,9 +61,6 @@ int ui_apps_columns(void);
 int ui_apps_rows(void);
 
 void ui_draw_splash(const char *status, uint32_t t_ms);
-void ui_draw_main(const struct ui_host *host, const struct ui_menu_item *items, int n, int sel,
-                  const char *console_ip, uint32_t t_ms);
-void ui_draw_apps(const struct ui_host *host, const struct ui_app *apps, int n, int sel, uint32_t t_ms);
 void ui_draw_settings(const struct ui_setting *rows, int n, int sel);
 void ui_draw_settings_page(const char *title, const struct ui_setting *rows, int n, int sel);
 void ui_draw_settings_options(const char *title,const struct ui_setting *rows,const int *kinds,int n,int sel);
@@ -81,7 +78,6 @@ void ui_draw_busy(const char *title, const char *message, uint32_t t_ms);
 void ui_draw_host_failure(const char *title,const char *reason);
 void ui_draw_confirm(const char *title,const char *message,const char *confirm);
 void ui_draw_switch_confirm(int selected);
-void ui_draw_profiles(const struct ui_setting *rows,int n,int selected,int factory_count);
 void ui_draw_message(int icon, const char *title, const char *text);
 void ui_draw_stats(const char *title, const struct ui_stat *stats, int n, const char *note);
 void ui_draw_stream_stats(const char *title, const struct ui_stat *stats, int n, const char *note, bool retry);
@@ -102,29 +98,23 @@ struct ui_dashboard {
     const struct ui_app *featured; /* running app or latest valid play history */
     int featured_id;
 };
-void ui_draw_dashboard(const struct ui_host *host,const struct ui_menu_item *items,int n,int sel,
-    const char *console_ip,const struct ui_dashboard *dashboard);
 /* Prepared outside drawing; the previous image remains valid during fades. */
-bool ui_home_prepare_cover(const char *host,const struct ui_app *app,uint32_t now);
 void ui_home_cancel_prepare(void);
 void ui_home_set_user_wallpaper(const uint32_t *pixels,int width,int height);
-void ui_draw_library(const struct ui_host *host,const struct ui_app *apps,int n,int sel,const char *filter);
 void ui_draw_list(const char *title,const struct ui_setting *rows,int n,int sel);
 void ui_draw_advisor(const struct ui_stat *rows,int n,const char *note,bool can_apply);
 
-int ui_dashboard_move(int selected,int dx,int dy,int count);
 void ui_set_page(int page);
 void ui_set_language(int language);
 const char *ui_translate(const char *english);
 /* Home: four destinations, one contextual action, up to eight recents, four shortcuts. */
-int ui_dashboard_move_tiles(int selected,int dx,int dy,int count,int recents);
 
-void ui_draw_app_details(const struct ui_host*,const struct ui_app*,const char *profile,const char *coverage,int selected);
 void ui_app_details_aurora(bool enabled,bool exists);
 void ui_draw_performance(const char *grade,const char *mode,float shown,const char *decode,
     const char *latency,const char *cause,const char *note,bool can_apply);
 
-void ui_draw_hosts(const struct ui_setting *rows,int n,int sel,int page,bool searching);
+void ui_draw_host_apps(const char *title,const struct ui_app *apps,int n,int sel);
+void ui_draw_hosts(const struct ui_setting *rows,int n,int sel,bool searching);
 
 /* Global theme, changed only by the local UI outside a streaming session. */
 void ui_set_appearance(int background,int accent);
@@ -147,4 +137,3 @@ void ui_launch_text(uint32_t *pixels,int width,int height);
 /* Tick only while Library owns the menu; returns whether its container moved. */
 bool ui_library_tick(uint32_t now);
 
-bool ui_home_tick(uint32_t now);

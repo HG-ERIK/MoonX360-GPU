@@ -101,7 +101,7 @@ static void header(stream_panel *p,int w,const char *title)
     cv_rrect_outline(c,18,20,22,15,4,1.5f,cv_mix(C_SUB,ui_theme_accent(),100));
     cv_circle(c,25,27,2,ui_theme_accent());cv_circle(c,34,27,2,ui_theme_accent());
     ink(p,FONT_BOLD,19,48,36,w-195,C_TEXT,"MoonX360");
-    ink(p,FONT_REGULAR,12,w-126,35,106,C_SUB,"BACK + L3");
+    ink(p,FONT_REGULAR,12,w-126,35,106,C_SUB,"BACK + START");
     ink(p,FONT_BOLD,27,20,89,w-40,C_TEXT,title);
 }
 static void session_card(stream_panel *p,int w,bool compact,const video_stats *vs,

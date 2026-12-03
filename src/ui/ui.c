@@ -467,7 +467,7 @@ static void footer(const struct hint *hints, int n, const char *right)
 static void header(const struct ui_host *host)
 {
     moon_logo(84, 56, 20);
-    text(FONT_BOLD, 23, 116, 58, C_TEXT, ui_translate("MoonX360"));
+    text(FONT_BOLD, 23, 116, 58, C_TEXT, ui_translate("MoonX360 GPU"));
     if (host) {
         char label[160];
         if (host->state == HOST_UNKNOWN)
@@ -503,25 +503,22 @@ static void begin_frame(void)
     draw_wallpaper();
 }
 
-static void top_nav(int focus,int active)
+static void top_nav(int active)
 {
-    static const char *names[]={"Home","Library","Computers","Settings"};
-    for(int i=0;i<4;i++) {
-        float cx=W/2-169.5f+(float)i*113;
-        uint32_t color=i==focus || i==active?C_TEXT:C_TEXT_DIM;
-        if(i==focus)rrect(cx-21,52,42,42,5,ARGB(95,15,25,22));
+    static const char *names[]={"Home","Client Settings"};
+    for(int i=0;i<2;i++) {
+        float cx=W/2-120+(float)i*240;
+        uint32_t color=i==active?C_TEXT:C_TEXT_DIM;
         if(i==0)moon_logo(cx,73,12);
-        else if(i==1){for(int j=0;j<3;j++)rrect(cx-11,63.0f+(float)j*8.0f,22,3,0,color);}
-        else if(i==2)icon(ICON_MONITOR,cx,73,14,color);
         else icon(ICON_GEAR,cx,73,14,color);
-        if(i==focus)text_center(FONT_REGULAR,15,cx,116,C_TEXT,ui_translate(names[i]));
-        else if(i==active)cv_fill(&cv,SI(cx-10),SI(101),SI(20),SI(2),C_ACCENT);
+        text_center(FONT_REGULAR,15,cx,116,color,ui_translate(names[i]));
+        if(i==active)cv_fill(&cv,SI(cx-40),SI(124),SI(80),SI(2),C_ACCENT);
     }
 }
 static void tabs(void)
 {
-    /* All native screens use Home's compact navigation and one content area. */
-    top_nav(-1,active_page==UI_LIBRARY?1:active_page==UI_HOME?2:3);
+    /* Two destinations on every screen: Home (PCs and what hangs off them) and Client Settings. */
+    top_nav(active_page==UI_SETTINGS?1:0);
     text_right(FONT_REGULAR,15,W-64,116,C_TEXT_FAINT,"LB / RB");
 }
 
@@ -561,78 +558,12 @@ void ui_draw_splash(const char *status, uint32_t t_ms)
     }
 }
 
-int ui_dashboard_move(int sel,int dx,int dy,int n)
-{
-    if(n<=0)return 0;
-    int next=sel+(dy?dy:dx);
-    return next<0?0:next>=n?n-1:next;
-}
 static struct {float current,target,origin;uint32_t now,started;bool active;} home_scroll;
 static struct {float current,target,origin;uint32_t started;bool active;} home_focus;
 static uint32_t home_wall_started;
-static void home_animate(float *value,float *origin,float target,uint32_t *started,bool *active)
-{
-    if(*value==target && !*active)return;
-    *origin=*value;*started=home_scroll.now;*active=ui_motion_enabled();
-    if(!*active)*value=target;
-}
-bool ui_home_tick(uint32_t now)
-{
-    home_scroll.now=now;bool changed=false;
-    if(home_scroll.active){float t=(now-home_scroll.started)/200.0f;if(t>=1 || !ui_motion_enabled())t=1;
-        float r=1-t;home_scroll.current=home_scroll.origin+(home_scroll.target-home_scroll.origin)*(1-r*r*r);
-        if(t>=1){home_scroll.current=home_scroll.target;home_scroll.active=false;}changed=true;}
-    if(home_focus.active){float t=(now-home_focus.started)/180.0f;if(t>=1 || !ui_motion_enabled())t=1;
-        float r=1-t;home_focus.current=home_focus.origin+(home_focus.target-home_focus.origin)*(1-r*r*r);
-        if(t>=1){home_focus.current=home_focus.target;home_focus.active=false;}changed=true;}
-    if(theme_background_id==4 && home_wall_previous>=0){
-        if(now-home_wall_started>=200 || !ui_motion_enabled())home_wall_previous=-1;
-        changed=true;
-    }
-    return changed;
-}
 /* Four destinations, a contextual action, portrait recents and four shortcuts. */
-static void dashboard_rect(int item,int recents,float *x,float *y,float *w,float *h)
-{
-    if(item<4){*x=W/2-169.5f+(float)item*113-20;*y=53;*w=40;*h=40;return;}
-    if(item==4){*x=64;*y=164;*w=500;*h=124;return;}
-    if(item<5+recents){
-        int index=item-5;float pos=64-home_scroll.current;
-        for(int i=0;i<index;i++) {float d=fabsf(home_focus.current-(float)i);if(d>1)d=1;pos+=164-58*d+18;}
-        float d=fabsf(home_focus.current-(float)index);if(d>1)d=1;
-        *w=164-58*d;*h=204-56*d;*x=pos;*y=H-194-*h;return;
-    }
-    int shortcut=item-5-recents;*w=(W-128-54)/4;*h=104;
-    *x=64+(float)shortcut*(*w+18);*y=H-172;
-}
-int ui_dashboard_move_tiles(int selected,int dx,int dy,int count,int recents)
-{
-    if(count<=0)return 0;if(selected<0 || selected>=count)selected=0;
-    int group=selected<4?0:selected==4?1:selected<5+recents?2:3;
-    int start=group==0?0:group==1?4:group==2?5:5+recents;
-    int length=group==0?4:group==1?1:group==2?recents:4;
-    if(dx){int next=selected+dx;return next>=start && next<start+length?next:selected;}
-    if(dy>0){if(group==0)return count>4?4:selected;
-        if(group==1)return 5;
-        if(group==2)return 5+recents;}
-    if(dy<0){if(group==1)return 0;
-        if(group==2)return 4;
-        if(group==3)return recents?5+(selected-start<recents?selected-start:recents-1):4;}
-    return selected;
-}
 
 static void placeholder_art(const char *name,float x,float y,float w,float h);
-static void dashboard_art(const struct ui_app *app,float x,float y,float w,float h)
-{
-    if(app && app->art) {
-        int iw=SI(TILE_W),ih=SI(TILE_H),sx=0,sy=0,sw=iw,sh=ih;
-        /* Fill the portrait rectangle without stretching the source cover. */
-        if((float)iw/(float)ih>w/h){sw=(int)((float)ih*w/h);sx=(iw-sw)/2;}
-        else {sh=(int)((float)iw*h/w);sy=(ih-sh)/2;}
-        ui_picture_region(&cv,app->art,iw,ih,sx,sy,sw,sh,S(x),S(y),S(w),S(h),255,app->generation);
-        ui_cover_fade_mark();
-    } else placeholder_art(app && app->name?app->name:ui_translate("Your games"),x,y,w,h);
-}
 /* Two cover transition slots and one user image. 1280x720 costs 3.52 MiB per
  * slot on CPU and GPU; preparation happens only after focus settles. */
 #define HOME_WALL_W 1280
@@ -679,31 +610,6 @@ static void home_wall_resample_rows(uint32_t *out,const uint32_t *source,int sw,
         out[y*HOME_WALL_W+x]=color;
     }
 }
-bool ui_home_prepare_cover(const char *host,const struct ui_app *app,uint32_t now)
-{
-    if(!app || !app->art)return false;
-    if(!home_wall_pending.active && home_wall_current>=0 && app->art==home_wall_source && app->generation==home_wall_source_generation &&
-       !strcmp(home_wall_host,host?host:""))return false;
-    if(!home_wall_pending.active || home_wall_pending.source!=app->art ||
-       home_wall_pending.generation!=app->generation || strcmp(home_wall_pending.host,host?host:"")) {
-        home_wall_pending.source=app->art;home_wall_pending.generation=app->generation;
-        snprintf(home_wall_pending.host,sizeof(home_wall_pending.host),"%s",host?host:"");
-        home_wall_pending.slot=home_wall_current==0?1:0;home_wall_pending.row=0;
-        ui_art_size(&home_wall_pending.w,&home_wall_pending.h);
-        for(int y=0;y<90;y++)for(int x=0;x<160;x++)
-            home_wall_small[y*160+x]=wall_sample(app->art,home_wall_pending.w,home_wall_pending.h,x,y,160,90,true);
-        home_wall_pending.active=true;
-    }
-    int next=home_wall_pending.row+24;if(next>HOME_WALL_H)next=HOME_WALL_H;
-    home_wall_resample_rows(home_wall[home_wall_pending.slot],home_wall_small,160,90,true,home_wall_pending.row,next);
-    home_wall_pending.row=next;
-    if(next<HOME_WALL_H)return false;
-    home_wall_previous=ui_motion_enabled()?home_wall_current:-1;home_wall_current=home_wall_pending.slot;home_wall_started=now;
-    home_wall_source=app->art;home_wall_source_generation=app->generation;
-    snprintf(home_wall_host,sizeof(home_wall_host),"%s",host?host:"");
-    home_wall_pending.active=false;
-    home_wall_generation[home_wall_current]++;ui_drop_main_cache();return true;
-}
 void ui_home_set_user_wallpaper(const uint32_t *pixels,int width,int height)
 {
     if(!pixels || width<=0 || height<=0 || width>2048 || height>2048)return;
@@ -733,16 +639,6 @@ static void draw_wallpaper(void)
         cv_fill(&cv,0,0,cv.w,SI(132),ARGB(112,5,10,13));
         cv_fill(&cv,0,SI(132),cv.w,SI(H-132),ARGB(32,4,8,10));
     }
-}
-static void dashboard_shortcut_icon(int item,int which,float x,float y)
-{
-    uint32_t color=HEX(0xC8D6CF);
-    if(!item) {
-        for(int i=0;i<4;i++)rrect(x+(float)(i%2)*19,y+(float)(i/2)*19,14,14,0,color);
-    } else if(item==1) {
-        cv_rrect_outline(&cv,S(x),S(y),S(38),S(27),0,S(2),color);
-        rrect(x+17,y+27,4,8,0,color);rrect(x+8,y+35,22,2,0,color);
-    } else icon(which,x+18,y+18,20,which==ICON_STOP?C_RED:color);
 }
 
 /* Hash the content, not temporary pointers supplied by app.c. */
@@ -775,147 +671,22 @@ static uint64_t main_key(const struct ui_host *host, const struct ui_menu_item *
     return key;
 }
 
-void ui_draw_dashboard(const struct ui_host *host,const struct ui_menu_item *items,int n,int sel,
-                       const char *console_ip,const struct ui_dashboard *dashboard)
+void ui_draw_hosts(const struct ui_setting *rows,int n,int sel,bool searching)
 {
-    perf_ui_begin();
-    ui_set_page(UI_HOME);
-    static const struct hint menu_hints[]={{"A","Open"},{"Y","Search"},{"B","Back"}};
-    static const struct hint start_hints[]={{"A","Start playing"},{"Y","Search"},{"B","Back"}};
-    int recent=dashboard?dashboard->recent_count:0;if(recent<0)recent=0;if(recent>8)recent=8;
-    int visible=5+recent+4;if(visible>n)visible=n;
-    if(sel<0 || sel>=visible)sel=0;
-    float focus_target=sel>=5 && sel<5+recent?(float)(sel-5):-1.0f;
-    if(home_focus.target!=focus_target) {
-        home_focus.target=focus_target;home_animate(&home_focus.current,&home_focus.origin,
-            home_focus.target,&home_focus.started,&home_focus.active);
-    }
-    uint64_t key=main_key(host,items,visible,console_ip);
-    key=main_hash_text(main_hash_text(key,dashboard?dashboard->profile:NULL),dashboard?dashboard->connection:NULL);
-    if(dashboard && dashboard->featured){const struct ui_app *a=dashboard->featured;
-        key=main_hash_text(key,a->name);key^=(uint64_t)(uintptr_t)a->art;
-        key=key*1099511628211ULL+a->generation+(unsigned)a->running;
-        key=key*1099511628211ULL+(unsigned)dashboard->featured_id;}
-    key=key*1099511628211ULL+(unsigned)sel;
-    key=key*1099511628211ULL+(unsigned)(home_focus.current*256);
-    key=key*1099511628211ULL+(unsigned)theme_background_id;
-#ifdef _XBOX
-    key=key*1099511628211ULL+(unsigned)input_connected_count();
-#endif
-    key=key*1099511628211ULL+(unsigned)(time(NULL)/60);
-    key=key*1099511628211ULL+home_wall_generation[theme_background_id==3?2:home_wall_current>=0?home_wall_current:0];
-    if(theme_background_id==4 && home_wall_previous>=0)key=key*1099511628211ULL+(home_scroll.now-home_wall_started)/16;
-    for(int i=0;dashboard && dashboard->recent && i<recent;i++) {
-        const struct ui_app *a=dashboard->recent+i;
-        key=main_hash_text(key,a->name);key^=(uint64_t)(uintptr_t)a->art;
-        key=key*1099511628211ULL+a->generation;
-    }
-    if(!ui_draw_enabled() && !main_cache.px)cv_init(&main_cache,cv.w,cv.h);
-    bool reused=false;
-    if(main_cache_valid && key==main_cache_key) {
-        if(ui_draw_enabled() && main_cache_gpu){cv_unclip(&cv);reused=ui_scene_restore(&cv);font_set_sink(&cv,ui_glyph);}
-        else if(!ui_draw_enabled() && !main_cache_gpu && main_cache.px){cv_copy(&cv,&main_cache);reused=true;}
-    }
-    if(!reused) {
-        begin_frame();
-        /* A precomputed wallpaper stays beneath all text and native tiles. */
-        header(host);
-        /* The right side remains open for the wallpaper. The small left
-         * context shows only real host, profile and application state. */
-        top_nav(sel<4?sel:-1,0);
-        {
-            float x,y,w,h;dashboard_rect(4,recent,&x,&y,&w,&h);
-            const struct ui_app *featured=dashboard?dashboard->featured:NULL;
-            bool running=featured && featured->running;
-            rrect(x,y,w,h,5,ARGB(222,16,25,28));
-            cv_rrect_outline(&cv,S(x),S(y),S(w),S(h),S(5),S(1),WITH_ALPHA(C_BORDER,190));
-            if(featured)dashboard_art(featured,x+8,y+9,78,106);
-            else {rrect(x+8,y+9,78,106,2,HEX(0x21363C));moon_logo(x+47,y+61,19);}
-            char context[160];snprintf(context,sizeof(context),"%s  \xC2\xB7  %s",
-                ui_translate(running?"Now playing":featured?"Last played":"Your games"),
-                host && host->name && host->name[0]?host->name:ui_translate("Your streaming PC"));
-            text_fit(FONT_REGULAR,15,x+101,y+22,w-116,C_TEXT_DIM,context);
-            text_fit(FONT_BOLD,23,x+101,y+48,w-116,C_TEXT,
-                featured && featured->name?featured->name:ui_translate("My Library"));
-            text_fit(FONT_REGULAR,16,x+101,y+72,w-116,C_TEXT_DIM,
-                dashboard && dashboard->profile?dashboard->profile:"");
-            text_fit(FONT_REGULAR,15,x+101,y+89,w-116,C_TEXT_DIM,
-                dashboard && dashboard->connection?dashboard->connection:"");
-            if(sel==4){
-                rrect(x+101,y+96,192,24,3,C_ACCENT);
-                text(FONT_BOLD,15,x+111,y+113,C_BG_BOTTOM,"A");
-                text_fit(FONT_BOLD,15,x+131,y+113,154,C_BG_BOTTOM,
-                    ui_translate(running?"Continue stream":"Start playing"));
-                if(featured){rrect(x+303,y+96,117,24,3,HEX(0x344348));
-                    text(FONT_BOLD,15,x+313,y+113,C_TEXT,"X");
-                    text_fit(FONT_REGULAR,15,x+333,y+113,81,C_TEXT,ui_translate("Details"));}
-            }
-        }
-        text(FONT_BOLD,18,64,H-404,C_TEXT,ui_translate("Recent Games"));
-        if(recent) {
-            for(int i=0;i<recent;i++) {
-                float x,y,w,h;dashboard_rect(5+i,recent,&x,&y,&w,&h);
-                if(x+w<64 || x>W-64)continue;
-                const struct ui_app *app=dashboard->recent+i;
-                rrect(x,y,w,h,3,HEX(0x172024));dashboard_art(app,x,y,w,h);
-                if(sel==5+i) {
-                    rrect(x,y+h-38,w,38,0,ARGB(198,4,8,10));
-                    text_fit(FONT_REGULAR,18,x+10,y+h-12,w-20,C_TEXT,app->name?app->name:"");
-                }
-            }
-        } else {
-            text(FONT_REGULAR,18,64,H-200,C_TEXT_DIM,ui_translate("Open Library. Your recent games will appear here."));
-        }
-        for(int i=5+recent;i<visible;i++) {
-            float x,y,w,h;dashboard_rect(i,recent,&x,&y,&w,&h);int shortcut=i-5-recent;
-            static const uint32_t colors[]={0x20382D,0x23343B,0x263B35,0x26362E};
-            rrect(x,y,w,h,4,HEX(colors[shortcut]));
-            cv_rrect_outline(&cv,S(x),S(y),S(w),S(h),S(4),S(1),WITH_ALPHA(C_BORDER,160));
-            dashboard_shortcut_icon(shortcut,items[i].icon,x+20,y+19);
-            text_fit(FONT_BOLD,19,x+20,y+h-17,w-40,C_TEXT,ui_translate(items[i].title));
-            if(items[i].subtitle)text_fit(FONT_REGULAR,15,x+62,y+37,w-82,C_TEXT_DIM,items[i].subtitle);
-        }
-        struct hint game_hints[]={{"A",sel==4 && dashboard && dashboard->featured && dashboard->featured->running?"Continue":"Play"},
-            {"X","Details"},{"Y","Search"},{"B","Back"}};
-        bool game_action=sel==4 && dashboard && dashboard->featured || sel>=5 && sel<5+recent;
-        footer(game_action?game_hints:sel==4?start_hints:menu_hints,game_action?4:3,NULL);
-        main_cache_key=key;main_cache_gpu=ui_draw_enabled();
-        if(ui_draw_enabled())main_cache_valid=ui_scene_store();
-        else if(main_cache.px){cv_copy(&main_cache,&cv);main_cache_valid=true;}
-        else main_cache_valid=false;
-    }
-    if(visible>0) {
-        float x,y,w,h;dashboard_rect(sel,recent,&x,&y,&w,&h);
-        cv_rrect_outline(&cv,S(x-3),S(y-3),S(w+6),S(h+6),S(5),S(2),C_ACCENT);
-        ui_focus_mark(UI_HOME,sel);
-        if(sel==4 && dashboard && dashboard->featured)
-            launch_source_tile(dashboard->featured,x+8,y+9,78,106);
-        if(sel>=5 && sel<5+recent && dashboard && dashboard->recent)
-            launch_source_tile(dashboard->recent+sel-5,x,y,w,h);
-    }
-}
-void ui_draw_main(const struct ui_host *host,const struct ui_menu_item *items,int n,int sel,
-                  const char *console_ip,uint32_t t_ms)
-{
-    (void)t_ms;ui_draw_dashboard(host,items,n,sel,console_ip,NULL);
-}
-
-void ui_draw_hosts(const struct ui_setting *rows,int n,int sel,int page,bool searching)
-{
-    ui_set_page(page);begin_frame();header(NULL);top_nav(-1,2);
-    text_right(FONT_REGULAR,15,W-64,116,C_TEXT_FAINT,"LB / RB");
-    breadcrumb(NULL,ui_translate("Hosts"));
+    ui_set_page(UI_HOME);begin_frame();header(NULL);tabs();
+    breadcrumb(NULL,ui_translate("My Computers"));
     int first=sel>=6?sel-5:0;
     for(int i=first;i<n && i<first+6;i++) {
         float y=196+(float)(i-first)*62;
+        bool add=i==n-1;
         card(64,y,W-128,54,0,i==sel);
-        text_fit(FONT_BOLD,21,86,y+24,510,C_TEXT,i>=n-2?ui_translate(rows[i].label):rows[i].label);
-        text_fit(FONT_REGULAR,16,86,y+45,510,C_TEXT_DIM,i>=n-2?ui_translate(rows[i].help):rows[i].help);
+        text_fit(FONT_BOLD,21,86,y+24,510,C_TEXT,add?ui_translate(rows[i].label):rows[i].label);
+        text_fit(FONT_REGULAR,16,86,y+45,510,C_TEXT_DIM,add?ui_translate(rows[i].help):rows[i].help);
         text_fit(FONT_REGULAR,18,650,y+33,W-736,C_TEXT_DIM,ui_translate(rows[i].value));
     }
-    text(FONT_REGULAR,16,64,615,C_TEXT_FAINT,ui_translate(searching?"Searching network...":"Saved hosts available. Y searches again."));
-    static const struct hint hints[]={{"A","Select"},{"X","Details"},{"Y","Search"},{"B","Back"}};
-    footer(hints,4,NULL);
+    text(FONT_REGULAR,16,64,615,C_TEXT_FAINT,ui_translate(searching?"Searching network...":"Y searches the network again."));
+    static const struct hint hints[]={{"A","Open"},{"Y","Search"}};
+    footer(hints,2,NULL);
 }
 
 static uint32_t name_color(const char *name)
@@ -965,17 +736,16 @@ bool ui_library_tick(uint32_t now)
     if(t>=1){library_scroll.current=library_scroll.target;library_scroll.active=false;}
     return true;
 }
-void ui_draw_library(const struct ui_host *host,const struct ui_app *apps,int n,int sel,const char *filter)
+/* A PC's page: its apps as tiles side by side, one Stream Settings button under them (sel == n). */
+void ui_draw_host_apps(const char *title,const struct ui_app *apps,int n,int sel)
 {
-    static const struct hint hints[]={{"A","Play"},{"B","Back"},{"X","Details"},{"Start","Menu"},{"Y","Refresh"}};
-    ui_set_page(UI_LIBRARY);begin_frame();header(host);tabs();
-    char count[32];snprintf(count,sizeof(count),ui_translate(n==1?"1 app":"%d apps"),n);
-    text(FONT_BOLD,UI_TEXT_TITLE,UI_SAFE_X,168,C_TEXT,ui_translate(filter?filter:"All Apps"));
-    text_right(FONT_REGULAR,UI_TEXT_META,W-UI_SAFE_X,168,C_TEXT_DIM,count);
-    if(n<=0){text(FONT_REGULAR,UI_TEXT_PRIMARY,UI_SAFE_X,330,C_TEXT_DIM,ui_translate("No apps here. Use Start to change view."));footer(hints+1,4,NULL);return;}
-    if(sel<0 || sel>=n)sel=0;
-    int first=sel>=UI_RAIL_VISIBLE?sel-UI_RAIL_VISIBLE+1:0;
-    uint64_t context=main_hash_text(main_hash_text(14695981039346656037ULL,filter),host?host->name:NULL)^(unsigned)n;
+    static const struct hint hints[]={{"A","Select"},{"Y","Host options"},{"B","Back"}};
+    ui_set_page(UI_HOME);begin_frame();header(NULL);tabs();
+    breadcrumb(NULL,ui_translate(title));
+    if(sel<0 || sel>n)sel=0;
+    int tile=sel<n?sel:n>0?n-1:0;
+    int first=tile>=UI_RAIL_VISIBLE?tile-UI_RAIL_VISIBLE+1:0;
+    uint64_t context=main_hash_text(14695981039346656037ULL,title)^(unsigned)n;
     float target=(float)first*(float)UI_RAIL_STEP;
     if(!library_scroll.known || library_scroll.context!=context) {
         library_scroll.current=library_scroll.target=target;library_scroll.active=false;library_scroll.known=true;library_scroll.context=context;
@@ -983,9 +753,9 @@ void ui_draw_library(const struct ui_host *host,const struct ui_app *apps,int n,
         library_scroll.origin=library_scroll.current;library_scroll.target=target;library_scroll.started=library_scroll.now;
         library_scroll.active=ui_motion_enabled();if(!library_scroll.active)library_scroll.current=target;
     }
-    /* Draw just the clipped visible rail and one overscan card either side.
-     * All cards share one position; no per-card animation or allocation. */
-    float top=212;cv_clip(&cv,SI(UI_SAFE_X-8),SI(top-10),cv.w-SI(UI_SAFE_X)-SI(UI_SAFE_X-8),SI(UI_RAIL_CARD_HEIGHT+66));
+    float top=196;
+    if(n<=0)text(FONT_REGULAR,UI_TEXT_PRIMARY,UI_SAFE_X,top+40,C_TEXT_DIM,ui_translate("No apps. The PC is offline or not paired. Y opens the host options."));
+    cv_clip(&cv,SI(UI_SAFE_X-8),SI(top-10),cv.w-SI(UI_SAFE_X)-SI(UI_SAFE_X-8),SI(UI_RAIL_CARD_HEIGHT+50));
     int begin=(int)(library_scroll.current/UI_RAIL_STEP)-1;if(begin<0)begin=0;
     int end=begin+UI_RAIL_VISIBLE+3;if(end>n)end=n;
     for(int i=begin;i<end;i++) {
@@ -994,14 +764,11 @@ void ui_draw_library(const struct ui_host *host,const struct ui_app *apps,int n,
         text_fit(i==sel?FONT_BOLD:FONT_REGULAR,i==sel?(float)UI_TEXT_PRIMARY:20.0f,x,top+UI_RAIL_CARD_HEIGHT+31,UI_RAIL_CARD_WIDTH,i==sel?C_TEXT:C_TEXT_DIM,apps[i].name);
     }
     cv_unclip(&cv);
-    /* The focused cover already carries its title. Keep the lower wallpaper
-     * open instead of repeating that title in a separate old-style bar. */
-    footer(hints,5,NULL);
-}
-
-void ui_draw_apps(const struct ui_host *host,const struct ui_app *apps,int n,int sel,uint32_t t_ms)
-{
-    (void)t_ms;ui_draw_library(host,apps,n,sel,"All Apps");
+    float y=top+UI_RAIL_CARD_HEIGHT+56;
+    card(UI_SAFE_X,y,W-2*UI_SAFE_X,54,0,sel==n);
+    text_fit(FONT_BOLD,21,UI_SAFE_X+22,y+34,400,C_TEXT,ui_translate("Stream Settings"));
+    text_right(FONT_REGULAR,18,W-UI_SAFE_X-22,y+34,C_TEXT_DIM,ui_translate("Open  >"));
+    footer(hints,3,NULL);
 }
 
 void ui_draw_settings(const struct ui_setting *rows, int n, int sel)
@@ -1038,6 +805,7 @@ static void settings_page(const char *title, const struct ui_setting *rows, int 
     header(NULL);
     tabs();
     breadcrumb(NULL,ui_translate(title));
+    if(!strcmp(title,"Client Settings"))text_fit(FONT_REGULAR,16,300,162,W-364,C_TEXT_DIM,ui_translate("These are MoonX360's own settings, not the host PC's."));
     float panel_h=rh*visible+16+(n>visible?UI_SETTINGS_PEEK:0);
     card(x,y,w,panel_h,UI_CORNER,false);
     cv_clip(&cv,SI(x+8),SI(y+8),SI(w-16),SI(panel_h-16));
@@ -1125,23 +893,6 @@ void ui_draw_settings_page(const char *title,const struct ui_setting *rows,int n
 {settings_page(title,rows,n,sel,true,NULL);}
 void ui_draw_settings_options(const char *title,const struct ui_setting *rows,const int *kinds,int n,int sel)
 {settings_page(title,rows,n,sel,true,kinds);}
-void ui_draw_profiles(const struct ui_setting *rows,int n,int sel,int factory_count)
-{
-    ui_set_page(UI_STREAM);begin_frame();header(NULL);tabs();breadcrumb(NULL,ui_translate("Stream Profile"));
-    int first=sel>2?sel-2:0;if(first>n-5)first=n>5?n-5:0;
-    float y=222;
-    text(FONT_BOLD,18,UI_SAFE_X,198,C_ACCENT,ui_translate(first<factory_count?"Factory":"My Profiles"));
-    for(int i=first;i<n && i<first+5;i++) {
-        if(i==factory_count && i>first){text(FONT_BOLD,18,UI_SAFE_X,y+18,C_ACCENT,ui_translate("My Profiles"));y+=28;}
-        bool on=i==sel;card(UI_SAFE_X,y,W-2*UI_SAFE_X,58,UI_CORNER,on);
-        text_fit(on?FONT_BOLD:FONT_REGULAR,22,UI_SAFE_X+24,y+36,600,on?C_TEXT:C_TEXT_DIM,rows[i].label);
-        text_right(FONT_REGULAR,19,W-UI_SAFE_X-24,y+36,C_TEXT_DIM,i==n-1?ui_translate(rows[i].value):rows[i].value);y+=66;
-    }
-    wrapped(FONT_REGULAR,18,UI_SAFE_X,608,W-2*UI_SAFE_X,24,C_TEXT_DIM,ui_translate(rows[sel].help));
-    struct hint hints[]={{"A","Use profile"},{"X","Edit"},{"Y","Manage"},{"B","Back"}};
-    if(sel==n-1){struct hint save[]={{"A","Save"},{"B","Back"}};footer(save,2,NULL);}
-    else footer(hints,4,NULL);
-}
 void ui_draw_confirm(const char *title,const char *message,const char *confirm)
 {
     cv_unclip(&cv);cv_fill(&cv,0,0,cv.w,cv.h,ARGB(170,0,0,0));
@@ -1206,30 +957,6 @@ void ui_draw_advisor(const struct ui_stat *rows,int n,const char *note,bool can_
 static bool aurora_detail_enabled,aurora_detail_exists;
 void ui_app_details_aurora(bool enabled,bool exists)
 {aurora_detail_enabled=enabled;aurora_detail_exists=exists;}
-void ui_draw_app_details(const struct ui_host *host,const struct ui_app *app,const char *profile,const char *coverage,int selected)
-{
-    ui_set_page(UI_LIBRARY);begin_frame();header(host);tabs();
-    breadcrumb(NULL,app->name);
-    app_tile(app,284,186,false,0);launch_source_tile(app,284,186,UI_RAIL_CARD_WIDTH,UI_RAIL_CARD_HEIGHT);
-    text_fit(FONT_BOLD,32,500,207,W-564,C_TEXT,app->name);
-    text_fit(FONT_REGULAR,19,500,244,W-564,C_TEXT_DIM,host && host->name?host->name:ui_translate("Your PC"));
-    text_fit(FONT_REGULAR,19,500,277,W-564,C_TEXT_DIM,ui_translate(profile));
-    const char *options[]={"Play","Stream Profile",app->favorite?"Remove favorite":"Add favorite","Performance history","Stop app","Launch coverage"};
-    const char *actions[]={"Start now",profile,app->favorite?"Remove":"Add","Open history  >",app->running?"Stop on PC":"Not running",coverage};
-    for(int i=0;i<(aurora_detail_enabled?7:6);i++) {
-        float y=290+(float)i*49;bool enabled=i!=4 || app->running;
-        card(500,y,W-564,50,2,i==selected);
-        const char *label=i==6?(aurora_detail_exists?"Aurora Shortcut":"Create Aurora Shortcut"):options[i];
-        const char *value=i==6?(aurora_detail_exists?"Manage  >":"Create  >"):actions[i];
-        text_fit(FONT_BOLD,21,524,y+33,260,!enabled?C_TEXT_FAINT:i==selected?C_TEXT:C_TEXT_DIM,ui_translate(label));
-        text_fit(FONT_REGULAR,18,796,y+32,W-880,!enabled?C_TEXT_FAINT:i==4?C_RED:C_TEXT_DIM,(i==1 || i==5)?value:ui_translate(value));
-    }
-    const char *action=selected==0?"Play now":selected==1?"Open stream settings":selected==2?(app->favorite?"Remove favorite":"Add favorite"):
-        selected==3?"Open history":selected==5?"Open settings  >":selected==6?"Open Aurora Shortcut":app->running?"Stop app":"Not running";
-    struct hint hints[]={{"A",action},{"B","Back"}};
-    if(selected==1 || selected==5){struct hint inline_hints[]={{"Left / Right","Change"},{"A","Details"},{"B","Back"}};footer(inline_hints,3,NULL);}
-    else footer(selected==4 && !app->running?hints+1:hints,selected==4 && !app->running?1:2,NULL);
-}
 
 void ui_draw_ip_editor(const int octets[4], int sel)
 {

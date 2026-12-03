@@ -41,7 +41,7 @@ static void system_ui_present(bool idle_only)
     if(gfx_system_ui_active() && (!idle_only || !video_xdk_is_streaming())) {
         dev->AcquireThreadOwnership();
         dev->Clear(0,NULL,D3DCLEAR_TARGET,0xff000000,1.0f,0);
-        dev->Present(NULL,NULL,NULL,NULL);
+        gfx_plain_present(dev);
         dev->ReleaseThreadOwnership();
     }
     LeaveCriticalSection(&dev_lock);
@@ -235,6 +235,15 @@ static ID3DXBuffer *compile(const char *src, const char *profile)
     return SUCCEEDED(hr) ? code : NULL;
 }
 
+static D3DPRESENT_PARAMETERS gfx_pp;
+D3DPRESENT_PARAMETERS *gfx_present_params(void) { return &gfx_pp; }
+/* Device flags the own GPU decoder runs with: its own thread on hardware thread 1, two buffered frames. */
+#define GFX_DEVICE_FLAGS ( D3DCREATE_CREATE_THREAD_ON_1 | D3DCREATE_BUFFER_2_FRAMES )
+/* A non-video Present. */
+void gfx_plain_present(D3DDevice *d)
+{
+    d->Present(NULL,NULL,NULL,NULL);
+}
 bool gfx_init(void)
 {
     static const D3DVERTEXELEMENT9 elements[] = {
@@ -244,7 +253,7 @@ bool gfx_init(void)
     };
     const char *ps_src[7] = { ps_rgb_src, ps_yuv_src, ps_yuv_quality_src, ps_rgba_src, ps_yuv_crt_src, ps_yuv_smooth_src, ps_yuv_smooth_crt_src };
     Direct3D *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    D3DPRESENT_PARAMETERS pp;
+    D3DPRESENT_PARAMETERS &pp = gfx_pp;
     XVIDEO_MODE mode;
     ID3DXBuffer *code;
     int i;
@@ -270,15 +279,16 @@ bool gfx_init(void)
     pp.EnableAutoDepthStencil = FALSE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
-    if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev))) {
+    if (FAILED(d3d->CreateDevice(0, D3DDEVTYPE_HAL, NULL, D3DCREATE_HARDWARE_VERTEXPROCESSING | GFX_DEVICE_FLAGS, &pp, &dev))) {
         if (dev) { dev->Release();dev=NULL; }
         backbuffer_width=UI_LOGICAL_WIDTH;backbuffer_height=UI_LOGICAL_HEIGHT;
         pp.BackBufferWidth=backbuffer_width;pp.BackBufferHeight=backbuffer_height;
-        if (FAILED(d3d->CreateDevice(0,D3DDEVTYPE_HAL,NULL,D3DCREATE_HARDWARE_VERTEXPROCESSING,&pp,&dev))) {
+        if (FAILED(d3d->CreateDevice(0,D3DDEVTYPE_HAL,NULL,D3DCREATE_HARDWARE_VERTEXPROCESSING | GFX_DEVICE_FLAGS,&pp,&dev))) {
             d3d->Release();return false;
         }
     }
     d3d->Release();
+    /* the console's H.264 decoder; must be set up before the first Present */
 
     if (FAILED(dev->CreateVertexDeclaration(elements, &decl)))
         return false;
@@ -334,14 +344,18 @@ void gfx_wait_fence(D3DDevice *d,DWORD fence)
 
 void gfx_draw_rect(D3DDevice *d, int shader, float x0, float y0, float x1, float y1)
 {
+    gfx_draw_rect_uv(d, shader, x0, y0, x1, y1, 0, 0, 1, 1);
+}
+void gfx_draw_rect_uv(D3DDevice *d, int shader, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1)
+{
     struct vertex q[4];
     float l = x0 / GFX_WIDTH * 2 - 1, r = x1 / GFX_WIDTH * 2 - 1;
     float t = 1 - y0 / GFX_HEIGHT * 2, b = 1 - y1 / GFX_HEIGHT * 2;
 
-    q[0].x = l; q[0].y = t; q[0].u = 0; q[0].v = 0;
-    q[1].x = r; q[1].y = t; q[1].u = 1; q[1].v = 0;
-    q[2].x = l; q[2].y = b; q[2].u = 0; q[2].v = 1;
-    q[3].x = r; q[3].y = b; q[3].u = 1; q[3].v = 1;
+    q[0].x = l; q[0].y = t; q[0].u = u0; q[0].v = v0;
+    q[1].x = r; q[1].y = t; q[1].u = u1; q[1].v = v0;
+    q[2].x = l; q[2].y = b; q[2].u = u0; q[2].v = v1;
+    q[3].x = r; q[3].y = b; q[3].u = u1; q[3].v = v1;
     d->SetVertexDeclaration(decl);
     d->SetVertexShader(vs);
     d->SetPixelShader(ps[shader]);
@@ -674,7 +688,7 @@ void ui_present(void)
     if (ui_draw_commands(&command_count)) {
         if (gfx_ui_draw(d)) {
             gfx_ui_submitted(d->InsertFence());
-            if(!gfx_system_ui_active()){d->Present(NULL, NULL, NULL, NULL);ui_focus_presented();}
+            if(!gfx_system_ui_active()){gfx_plain_present(d);ui_focus_presented();}
             gfx_end();
             return;
         }
@@ -707,6 +721,6 @@ void ui_present(void)
     gfx_draw_layout_rect(d,GFX_SHADER_RGB,0,0,(float)layout_width,(float)layout_height);
     d->SetTexture(0, NULL);
     ui_fence[k] = d->InsertFence();
-    if(!gfx_system_ui_active()){d->Present(NULL, NULL, NULL, NULL);ui_focus_presented();}
+    if(!gfx_system_ui_active()){gfx_plain_present(d);ui_focus_presented();}
     gfx_end();
 }
